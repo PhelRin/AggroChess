@@ -2,7 +2,7 @@
 
 **AggroChess** is an aggressive, sacrificial chess engine written in Rust, in the spirit of Mikhail Tal. It is built to be *fun to play against*: it castles into attacks, throws pawns at your king, keeps pieces on the board, avoids draws, and will happily give up material to rip your king open. The goal is not to beat Stockfish. The goal is to play the kind of chess people enjoy losing to (and occasionally beating).
 
-Current version: **4.6.1**. What changed in each version is on the [Releases](https://github.com/PhelRin/AggroChess/releases) page.
+Current version: **4.7.0**. What changed in each version is on the [Releases](https://github.com/PhelRin/AggroChess/releases) page.
 
 * **Play it in your browser:** https://playaggro.netlify.app/ (game review, clocks, premoves, play from any position, share links and highlight clips).
 * **Watch it solve puzzles:** https://playaggro.netlify.app/puzzles.html
@@ -104,7 +104,7 @@ To change the personality, edit `AGGRESSION` or `KING_CLAMP` in `src/eval.rs`, o
    ```
 3. Find the binary at `target/release/aggro_chess.exe` (Windows) or `target/release/aggro_chess` (Linux/macOS). The opening book and both networks are built in; `ph-gambitbook.bin` next to it is optional.
 
-`cargo test --release` runs the test suite. `aggro_chess bench` prints a node count that is the same for every correct build of a version (170599 for v4.6.1), and the speed of your machine.
+`cargo test --release` runs the test suite. `aggro_chess bench` prints a node count that is the same for every correct build of a version (170599 for v4.6.1 and v4.7.0), and the speed of your machine.
 
 ### Retraining the network
 
