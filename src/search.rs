@@ -2995,7 +2995,8 @@ fn search_position_inner(
         let rescue_par = |cs: &[Move], quick: Option<Duration>| -> Vec<Option<(i32, i32, Vec<Move>)>> {
             let workers = num_threads.min(cs.len()).max(1);
             let n = cs.len();
-            let mb = (RESCUE_TT_MB.load(Ordering::Relaxed).clamp(1, 1024) as usize / workers).max(8);
+            let mb = RESCUE_TT_MB.load(Ordering::Relaxed).clamp(1, 1024) as usize;
+            let mb = mb.min(256 / workers).max(mb.min(16));
             let (b, h, sp, cs) = (board.clone(), r_hashes.clone(), r_sac, cs.to_vec());
             let r = run_parallel(n, workers, Arc::new(move |i| {
                 let each = quick.unwrap_or_else(|| hard.saturating_sub(start.elapsed()) / (n - i).div_ceil(workers) as u32);
@@ -3272,7 +3273,8 @@ fn search_position_inner(
                     sac_budget.saturating_sub(look_start.elapsed()) / (n_sac - ci) as u32
                 };
                 let look_stop = Arc::new(AtomicBool::new(false));
-                let look_tt = Arc::new(TranspositionTable::new(LOOK_TT_MB.load(Ordering::Relaxed) as usize));
+                // (with helpers the look's table fills that much faster: it grows with them, up to four)
+                let look_tt = Arc::new(TranspositionTable::new(LOOK_TT_MB.load(Ordering::Relaxed) as usize * num_threads.min(4)));
                 let cand_start = Instant::now();
                 // The sacrifice's own follow-up sacrifice (Qf6+ Bxf6 gxf6+ Kg8, and now
                 // Rxh7!): a short search finds the main line, and our next position on it with
