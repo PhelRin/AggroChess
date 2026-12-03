@@ -2969,6 +2969,9 @@ fn search_position_inner(
     }
 
     // ---- rescue look ----
+    // (side by side, the looks can finish well before the hard limit when some find a mate
+    // fast; the time left then must not go to the swindle, which would overrule them)
+    let mut rescue_ran_par = false;
     if !rescue_cands.is_empty()
         && best_score.abs() < MATE_BOUND
         && best_score <= -RESCUE_BELOW.load(Ordering::Relaxed)
@@ -3032,6 +3035,7 @@ fn search_position_inner(
             let n = order.len() as u32;
             let mut reference: Option<i32> = None;
             let mut par = if num_threads > 1 {
+                rescue_ran_par = true;
                 rescue_par(&order, None)
             } else {
                 Vec::new()
@@ -3447,6 +3451,7 @@ fn search_position_inner(
     // the most of the opponent's natural replies (captures and checks count extra) would throw
     // their advantage away.
     if SWINDLE.load(Ordering::Relaxed)
+        && !rescue_ran_par
         && s.node_limit.is_none()
         && best_score <= -SWINDLE_MIN
         && best_score > -SWINDLE_MAX
