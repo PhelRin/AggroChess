@@ -2986,20 +2986,23 @@ fn search_position_inner(
         // With several threads the moves are looked at side by side, each by its own search
         // with its own table: the same time over fewer rounds, so every look gets deeper.
         let (r_hashes, r_sac) = (s.hashes.clone(), s.sac);
-        let rescue_par = |cs: &[Move], total: Duration| -> Vec<Option<(i32, i32, Vec<Move>)>> {
+        // `quick`: every look gets the same time. Otherwise a look takes, when it starts, its
+        // share of what is left up to the hard limit (as on one thread), so time a short look
+        // leaves over goes to the ones after it.
+        let rescue_par = |cs: &[Move], quick: Option<Duration>| -> Vec<Option<(i32, i32, Vec<Move>)>> {
             let workers = num_threads.min(cs.len()).max(1);
-            let rounds = cs.len().div_ceil(workers).max(1) as u32;
-            let each = total / rounds;
+            let n = cs.len();
             let mb = (RESCUE_TT_MB.load(Ordering::Relaxed).clamp(1, 1024) as usize / workers).max(8);
             let (b, h, sp, cs) = (board.clone(), r_hashes.clone(), r_sac, cs.to_vec());
-            let r = run_parallel(cs.len(), workers, Arc::new(move |i| {
+            let r = run_parallel(n, workers, Arc::new(move |i| {
+                let each = quick.unwrap_or_else(|| hard.saturating_sub(start.elapsed()) / (n - i).div_ceil(workers) as u32);
                 let tt = Arc::new(TranspositionTable::new(mb));
                 sub_search_ex(&tt, &b, &h, sp, each, vec![cs[i]], MAX_PLY as i32 - 8, true)
             }));
             r.into_iter().map(|x| x.flatten()).collect()
         };
         if num_threads > 1 && RESCUE_QUICK_PCT.load(Ordering::Relaxed) > 0 && !cands.is_empty() {
-            let res = rescue_par(&cands, quick * cands.len() as u32);
+            let res = rescue_par(&cands, Some(quick * cands.len() as u32 / cands.len().div_ceil(num_threads.min(cands.len())) as u32));
             for (&c, r) in cands.iter().zip(res) {
                 if let Some((sc, d, _)) = r {
                     if print_info && std::env::var("AGGRO_LOOKDBG").is_ok() {
@@ -3029,7 +3032,7 @@ fn search_position_inner(
             let n = order.len() as u32;
             let mut reference: Option<i32> = None;
             let mut par = if num_threads > 1 {
-                rescue_par(&order, hard.saturating_sub(start.elapsed()))
+                rescue_par(&order, None)
             } else {
                 Vec::new()
             };
