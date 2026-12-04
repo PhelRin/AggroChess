@@ -81,6 +81,7 @@ AggroChess is deliberately weaker than it could be: its speculative sacrifices c
 
 * **[Coliseum](https://github.com/PhelRin/coliseum)**: a chess engine manager for tournaments and SPRT tests. AggroChess comes with it, and you can play against it in two clicks.
 * **[playaggro.netlify.app](https://playaggro.netlify.app/)**: AggroChess in the browser, built to WebAssembly.
+* **[Chessreps cursed bots](https://www.chessreps.com/cursed-bots)**: Mr. Brilliant and Wrath, two of the Croissant bots, play with AggroChess in the browser. Mr. Brilliant thinks 2.5 seconds a move, Wrath about 0.35.
 * **[ChessVision](https://github.com/awne8886/chessvis)** by awne8886: a Firefox add-on that plays chess.com's computer bots, with AggroChess as one of its engines in a multi-threaded browser build. The helper threads in v4.7.0 started there.
 * **[A.C.A.S](https://github.com/Psyyke/A.C.A.S)** by Psyyke: a chess assistant that runs outside engines. It changed how it sends search commands so AggroChess's long thinks work, and its tests use AggroChess.
 * **[learn-chess](https://github.com/protoEvangelion/learn-chess)** by protoEvangelion: a free 3D chess app with an AI coach. Its game review asks AggroChess for a sacrifice the player could have played, then lets Stockfish judge it.
