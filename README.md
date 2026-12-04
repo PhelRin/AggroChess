@@ -77,6 +77,15 @@ Every line is checked for legality by a test, and every book move was screened w
 
 AggroChess is deliberately weaker than it could be: its speculative sacrifices cost it games a calmer version of itself would win. It is still far stronger than most human players. When it plays a sacrifice, the score it reports includes the sacrifice bonus, so it can look a bit more optimistic than it is for that move.
 
+## Projects using AggroChess
+
+* **[Coliseum](https://github.com/PhelRin/coliseum)**: a chess engine manager for tournaments and SPRT tests. AggroChess comes with it, and you can play against it in two clicks.
+* **[playaggro.netlify.app](https://playaggro.netlify.app/)**: AggroChess in the browser, built to WebAssembly.
+* **[ChessVision](https://github.com/awne8886/chessvis)** by awne8886: a Firefox add-on that plays chess.com's computer bots, with AggroChess as one of its engines in a multi-threaded browser build. The helper threads in v4.7.0 started there.
+* **[A.C.A.S](https://github.com/Psyyke/A.C.A.S)** by Psyyke: a chess assistant that runs outside engines. It changed how it sends search commands so AggroChess's long thinks work, and its tests use AggroChess.
+
+Using AggroChess in a project of your own? Open an issue and it can be added here.
+
 ## Under the hood
 
 * **Evaluation (`src/nnue.rs`, `src/eval.rs`):** an NNUE with 768 inputs (piece and square), a 256-neuron hidden layer for each side, SCReLU activation and 8 output buckets by the number of pieces on the board, updated incrementally as the search makes moves. It was trained **only on AggroChess's own self-play games**: no Stockfish or Leela data, no outside nets. The personality (king danger against *your* king, trade aversion, pieces aimed at the king) is added on top of it. A classical evaluation takes over against a bare king and in pawnless endgames with five pieces or fewer.
