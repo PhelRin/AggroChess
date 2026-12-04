@@ -83,6 +83,9 @@ AggroChess is deliberately weaker than it could be: its speculative sacrifices c
 * **[playaggro.netlify.app](https://playaggro.netlify.app/)**: AggroChess in the browser, built to WebAssembly.
 * **[ChessVision](https://github.com/awne8886/chessvis)** by awne8886: a Firefox add-on that plays chess.com's computer bots, with AggroChess as one of its engines in a multi-threaded browser build. The helper threads in v4.7.0 started there.
 * **[A.C.A.S](https://github.com/Psyyke/A.C.A.S)** by Psyyke: a chess assistant that runs outside engines. It changed how it sends search commands so AggroChess's long thinks work, and its tests use AggroChess.
+* **[learn-chess](https://github.com/protoEvangelion/learn-chess)** by protoEvangelion: a free 3D chess app with an AI coach. Its game review asks AggroChess for a sacrifice the player could have played, then lets Stockfish judge it.
+
+AggroChess's release notes are also quoted in the research notes of [Magic Chess](https://github.com/AchillesHubTeam/magic-chess), a Tal-inspired engine built on Stockfish 19.
 
 Using AggroChess in a project of your own? Open an issue and it can be added here.
 
