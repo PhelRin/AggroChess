@@ -85,7 +85,10 @@ AggroChess is deliberately weaker than it could be: its speculative sacrifices c
 * **[A.C.A.S](https://github.com/Psyyke/A.C.A.S)** by Psyyke: a chess assistant that runs outside engines. It changed how it sends search commands so AggroChess's long thinks work, and its tests use AggroChess.
 * **[learn-chess](https://github.com/protoEvangelion/learn-chess)** by protoEvangelion: a free 3D chess app with an AI coach. Its game review asks AggroChess for a sacrifice the player could have played, then lets Stockfish judge it.
 
-AggroChess's release notes are also quoted in the research notes of [Magic Chess](https://github.com/AchillesHubTeam/magic-chess), a Tal-inspired engine built on Stockfish 19.
+Two projects have also written about AggroChess:
+
+* **[ARIA](https://github.com/cossonn-coder/aria)** by NicoTagada, a French chess coach, [tested AggroChess 4.5.0](https://github.com/cossonn-coder/aria/blob/main/docs/sprint49/audit_aggrochess.md). That test led to v4.6.0's set of famous sacrifices (`tests/famous.epd`) and its fix for `go movetime 4000`.
+* **[Magic Chess](https://github.com/AchillesHubTeam/magic-chess)**, a Tal-inspired engine built on Stockfish 19, quotes AggroChess's release notes in its research notes.
 
 Using AggroChess in a project of your own? Open an issue and it can be added here.
 
