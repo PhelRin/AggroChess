@@ -45,3 +45,4 @@ Against v4.6.1 at 60 s + 0.6 s, 2 threads each, 20 balanced openings from both s
 - `aggro_chess.exe`: Windows x64. SHA-256: `dd787ce8274067c5c8dd12e247467127b864d37d0025dc284deb5a40c7536e56`
 - `aggro_chess-linux-x86_64`: Linux x64 (a static build that needs nothing installed). Run `chmod +x aggro_chess-linux-x86_64` once. SHA-256: `f9266da83dd85996ff4f00d32e24d652426d18fb839f3879849479488397fc22`
 - `AggroChess-4.7.0-wasm.zip`: the WebAssembly build for web projects, with a README and an example worker. It runs on one thread, so it plays exactly as 4.6.1's did. SHA-256: `3508c107c998af229f4ab8899371d9cf30a9abd160648eb38cf5f81f339b4257`
+- `AggroChess-Engine-4.7.0.apk`: Android (64-bit and 32-bit ARM, Android 7.0 or newer). It's an engine, not a game: install it, then pick AggroChess as the engine in a chess app that can load outside engines, such as DroidFish or Chess for Android. SHA-256: `ed905fb4f0a030e09f05fe0d44ae7e570fe1b149a9ff080a3a1f721e70d32884`
