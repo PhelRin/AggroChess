@@ -64,6 +64,10 @@ impl Engine {
             }
         }
     }
+    /// Closes the engine's stdin, as a GUI that exits or a script that ends does.
+    fn close_input(&mut self) {
+        drop(self.child.stdin.take());
+    }
     fn board_fen(&mut self) -> String {
         self.send("d");
         let lines = self.wait_for("stalemate box", Duration::from_secs(5)).expect("d output");
@@ -133,4 +137,25 @@ fn go_mate_stops_at_the_mate_and_keeps_to_its_length() {
     let lines = e.wait_for("bestmove", Duration::from_secs(10)).expect("no bestmove after go mate 2");
     let bm = lines.last().unwrap();
     assert!(bm == "bestmove e1e8" || bm == "bestmove d3d8", "{}", bm);
+}
+
+#[test]
+fn end_of_input_lets_a_limited_search_answer() {
+    let mut e = Engine::start();
+    e.send(&format!("position fen {}", MIDDLEGAME));
+    e.send("go depth 9");
+    e.close_input();
+    let lines = e.wait_for("bestmove", Duration::from_secs(20)).expect("no bestmove after end of input");
+    // the search ran to the depth it was asked for
+    assert!(lines.iter().any(|l| l.starts_with("info depth 9 ")), "{:?}", lines);
+}
+
+#[test]
+fn end_of_input_stops_an_infinite_search_with_a_bestmove() {
+    let mut e = Engine::start();
+    e.send(&format!("position fen {}", MIDDLEGAME));
+    e.send("go infinite");
+    std::thread::sleep(Duration::from_millis(300));
+    e.close_input();
+    assert!(e.wait_for("bestmove", Duration::from_secs(5)).is_some(), "no bestmove after end of input");
 }

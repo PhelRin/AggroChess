@@ -57,6 +57,8 @@ pub fn uci_loop() {
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let mut search_thread: Option<std::thread::JoinHandle<()>> = None;
+    // the running search ends only on "stop" ("go infinite", or "go" with no limit)
+    let mut search_open_ended = false;
 
     init_log();
     let stdin = io::stdin();
@@ -610,6 +612,8 @@ pub fn uci_loop() {
                     }
                 }
 
+                search_open_ended = infinite
+                    || (limits.depth.is_none() && limits.nodes.is_none() && limits.mate.is_none() && limits.hard.is_none());
                 let search_board = board.clone();
                 let stop_clone = Arc::clone(&stop_flag);
                 let hist = history_hashes.clone();
@@ -652,6 +656,18 @@ pub fn uci_loop() {
         }
         let _ = io::stdout().flush();
     }
+    // End of input: the GUI closed the pipe, or a script ran out of commands. A search that is
+    // still running used to die with the process, so `printf "position ...\ngo depth 10\n" |
+    // aggro_chess` printed nothing. A search with a limit now finishes and prints its bestmove;
+    // one that would only end on "stop" is stopped, as "quit" would.
+    if let Some(h) = search_thread.take() {
+        if search_open_ended {
+            stop_flag.store(true, Ordering::Relaxed);
+        }
+        let _ = h.join();
+    }
+    search::flush_eval_dump();
+    let _ = io::stdout().flush();
 }
 
 /// The start board of a `position` command and the index of its first move token.
