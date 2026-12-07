@@ -170,3 +170,15 @@ fn a_line_that_is_not_utf8_does_not_end_the_engine() {
     e.send("isready");
     assert!(e.wait_for("readyok", Duration::from_secs(5)).is_some(), "the engine stopped reading after the line");
 }
+
+#[test]
+fn a_book_path_that_is_a_directory_does_not_abort() {
+    let mut e = Engine::start();
+    e.send(&format!("setoption name BookPath value {}", env!("CARGO_MANIFEST_DIR")));
+    e.send("position startpos");
+    // the first timed "go" loads the book
+    e.send("go wtime 2000 btime 2000");
+    assert!(e.wait_for("bestmove", Duration::from_secs(10)).is_some(), "the engine died loading the book");
+    e.send("isready");
+    assert!(e.wait_for("readyok", Duration::from_secs(5)).is_some());
+}
