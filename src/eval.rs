@@ -26,6 +26,15 @@ pub static AGGRESSION: AtomicI32 = AtomicI32::new(220);
 /// King clamp bonus (a pawn of ours on the 6th rank against the enemy king), personality
 /// layer, at the default aggression. 0 = off.
 pub static KING_CLAMP: AtomicI32 = AtomicI32::new(45);
+
+/// Tests share the engine's global knobs (engine colour, KING_CLAMP, thread count, ...): a test
+/// that sets one and then evaluates must not have another test change it in between. Every
+/// test that evaluates or searches holds this lock.
+#[cfg(test)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 /// 0 = white, 1 = black, 2 = no engine side (fully symmetric evaluation).
 pub static ENGINE_COLOR: AtomicU8 = AtomicU8::new(2);
 
@@ -983,6 +992,7 @@ mod tests {
     /// full evaluation.
     #[test]
     fn lean_personality_matches_full() {
+        let _g = crate::eval::test_lock();
         let mut seed = 0x9E3779B97F4A7C15u64;
         for side in [Color::White, Color::Black] {
             set_engine_color(Some(side));
