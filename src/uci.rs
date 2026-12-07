@@ -436,28 +436,18 @@ pub fn uci_loop() {
             }
             "position" => {
                 stop_and_join(&stop_flag, &mut search_thread);
+                // A position the engine cannot read is rejected as a whole: the previous
+                // position (and its history) stays, and the moves after it are NOT played on
+                // that old board (which used to search a position the GUI never asked for).
+                let (start_board, moves_index) = match parse_position(&tokens) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        out!("info string Error in position command ({}), position unchanged", e);
+                        continue;
+                    }
+                };
+                board = start_board;
                 history_hashes.clear();
-                let mut moves_index = None;
-                if tokens.len() >= 2 && tokens[1] == "startpos" {
-                    board = Board::default();
-                    if tokens.len() >= 3 && tokens[2] == "moves" {
-                        moves_index = Some(3);
-                    }
-                } else if tokens.len() >= 2 && tokens[1] == "fen" {
-                    let mut i = 2;
-                    let mut parts = Vec::new();
-                    while i < tokens.len() && tokens[i] != "moves" {
-                        parts.push(tokens[i]);
-                        i += 1;
-                    }
-                    match Board::from_fen(&parts.join(" "), false) {
-                        Ok(b) => board = b,
-                        Err(e) => out!("info string Error parsing FEN: {:?}", e),
-                    }
-                    if i < tokens.len() {
-                        moves_index = Some(i + 1);
-                    }
-                }
                 history_hashes.push(board.hash());
                 // material (White's view) before each move, and who moved, for sacrifice tracking
                 let mut mat_hist = vec![sac_material(&board)];
@@ -645,6 +635,63 @@ pub fn uci_loop() {
     }
 }
 
+/// The start board of a `position` command and the index of its first move token.
+pub fn parse_position(tokens: &[&str]) -> Result<(Board, Option<usize>), String> {
+    match tokens.get(1).copied() {
+        Some("startpos") => {
+            let moves = if tokens.get(2) == Some(&"moves") { Some(3) } else { None };
+            Ok((Board::default(), moves))
+        }
+        Some("fen") => {
+            let end = tokens.iter().skip(2).position(|&t| t == "moves").map(|i| i + 2).unwrap_or(tokens.len());
+            let board = parse_fen(&tokens[2..end])?;
+            Ok((board, if end < tokens.len() { Some(end + 1) } else { None }))
+        }
+        _ => Err("expected startpos or fen".to_string()),
+    }
+}
+
+/// Reads the FEN fields of a `position fen` command. A strict FEN is taken as it is. What GUIs
+/// and tools also send is accepted when it still describes one position: the fields after the
+/// board may be missing (an EPD-style FEN without clocks, or without castling and en passant),
+/// a fullmove number of 0 or a negative halfmove clock is normalised, extra fields after the
+/// sixth are ignored, castling rights whose king or rook is not on its square are dropped, and
+/// an en passant square that cannot be is dropped. An impossible board (two kings, pawns on
+/// the first rank, the side not to move in check) is still an error.
+pub fn parse_fen(fields: &[&str]) -> Result<Board, String> {
+    let exact = fields.join(" ");
+    let first_err = match Board::from_fen(&exact, false) {
+        Ok(b) => return Ok(b),
+        Err(e) => format!("{:?}", e),
+    };
+    if fields.len() < 2 {
+        return Err(first_err);
+    }
+    let get = |i: usize, default: &'static str| fields.get(i).copied().unwrap_or(default);
+    let half = get(4, "0").parse::<i64>().map(|v| v.clamp(0, 100)).unwrap_or(0);
+    let full = get(5, "1").parse::<i64>().map(|v| v.clamp(1, u16::MAX as i64)).unwrap_or(1);
+    let (placement, stm, castling, ep) = (fields[0], fields[1], get(2, "-"), get(3, "-"));
+    let try_fen = |castling: &str, ep: &str| Board::from_fen(&format!("{} {} {} {} {} {}", placement, stm, castling, ep, half, full), false);
+    let mut eps = vec![ep];
+    if ep != "-" {
+        eps.push("-");
+    }
+    // castling rights: the largest subset of the given ones that is valid
+    let rights: Vec<char> = castling.chars().filter(|c| "KQkq".contains(*c)).collect();
+    let mut subsets: Vec<u32> = (0..(1u32 << rights.len())).collect();
+    subsets.sort_by_key(|s| std::cmp::Reverse(s.count_ones()));
+    for ep in eps {
+        for &keep in &subsets {
+            let c: String = rights.iter().enumerate().filter(|(i, _)| keep & (1 << i) != 0).map(|(_, c)| *c).collect();
+            let c = if c.is_empty() { "-".to_string() } else { c };
+            if let Ok(b) = try_fen(&c, ep) {
+                return Ok(b);
+            }
+        }
+    }
+    Err(first_err)
+}
+
 /// Material from White's point of view (pawn 100, knight 320, bishop 330, rook 500, queen 900).
 fn sac_material(board: &Board) -> i32 {
     const VAL: [i32; 6] = [100, 320, 330, 500, 900, 0];
@@ -716,4 +763,54 @@ fn stop_and_join(stop: &Arc<AtomicBool>, handle: &mut Option<std::thread::JoinHa
         let _ = h.join();
     }
     stop.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fen(s: &str) -> Result<String, String> {
+        parse_fen(&s.split_whitespace().collect::<Vec<_>>()).map(|b| b.to_string())
+    }
+
+    #[test]
+    fn fen_without_clocks_or_with_odd_numbers_is_read() {
+        // EPD-style FEN (no clocks): used to be rejected, and the engine kept the old board
+        assert_eq!(fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -").unwrap(), "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+        assert_eq!(fen("4k3/8/8/8/8/8/8/4K3 w - - 0").unwrap(), "4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        assert_eq!(fen("4k3/8/8/8/8/8/8/4K3 w").unwrap(), "4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        assert_eq!(fen("4k3/8/8/8/8/8/8/4K3 w - - 0 0").unwrap(), "4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        assert_eq!(fen("4k3/8/8/8/8/8/8/4K3 w - - -5 1").unwrap(), "4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        assert_eq!(fen("4k3/8/8/8/8/8/8/4K3 w - - 3 9 extra junk").unwrap(), "4k3/8/8/8/8/8/8/4K3 w - - 3 9");
+        // castling rights without their rook: the impossible ones are dropped, the rest kept
+        assert_eq!(fen("r3k2r/8/8/8/8/8/8/4K3 b KQkq - 0 1").unwrap(), "r3k2r/8/8/8/8/8/8/4K3 b kq - 0 1");
+        assert_eq!(fen("r3k3/8/8/8/8/8/8/R3K2R w KQkq - 0 1").unwrap(), "r3k3/8/8/8/8/8/8/R3K2R w KQq - 0 1");
+    }
+
+    #[test]
+    fn impossible_positions_are_still_errors() {
+        for bad in [
+            "this is not a fen",
+            "",
+            "4k3/8/8/8/8/8/8/4KK2 w - - 0 1",
+            "4k3/8/8/8/8/8/8/P3K3 w - - 0 1",
+            "4k3/8/8/8/8/8/4q3/4K3 b - - 0 1",
+            "8/8/8/8/8/8/8/8 w - - 0 1",
+        ] {
+            assert!(fen(bad).is_err(), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn bad_position_command_is_rejected_whole() {
+        let toks = |s: &'static str| s.split_whitespace().collect::<Vec<_>>();
+        assert!(parse_position(&toks("position fen this is not a fen moves b8c6")).is_err());
+        assert!(parse_position(&toks("position")).is_err());
+        assert!(parse_position(&toks("position xyz moves e2e4")).is_err());
+        let (b, m) = parse_position(&toks("position fen 4k3/8/8/8/8/8/8/4K3 w - - moves e1e2")).unwrap();
+        assert_eq!(b.to_string(), "4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+        assert_eq!(m, Some(7));
+        let (_, m) = parse_position(&toks("position startpos moves e2e4")).unwrap();
+        assert_eq!(m, Some(3));
+    }
 }
