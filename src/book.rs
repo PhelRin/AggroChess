@@ -683,7 +683,7 @@ mod queen_trades {
                     eval::AGGRESSION.store(a, Ordering::Relaxed);
                     search::SACRIFICE_BONUS.store(sb, Ordering::Relaxed);
                     search::CONTEMPT.store(c, Ordering::Relaxed);
-                    let limits = search::Limits { depth: Some(12), soft: Some(std::time::Duration::from_millis(250)), hard: Some(std::time::Duration::from_millis(400)), nodes: None, asked: None };
+                    let limits = search::Limits { depth: Some(12), soft: Some(std::time::Duration::from_millis(250)), hard: Some(std::time::Duration::from_millis(400)), nodes: None, asked: None, mate: None };
                     let (m, _) = search::search_position(&board, &hist, limits, Arc::new(AtomicBool::new(false)), false);
                     let Some(m) = m else { break };
                     tail.push(format!("{}", cozy_chess::util::display_san_move(&board, m)));

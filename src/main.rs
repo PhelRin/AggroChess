@@ -205,7 +205,7 @@ mod tests {
         let _g = crate::eval::test_lock();
         // Re8# mates at once, but Qd8+! Bxd8 Re8# is prettier
         let b: Board = "6k1/5ppp/5b2/8/8/3Q4/5PPP/4R1K1 w - - 0 1".parse().unwrap();
-        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_millis(500)), hard: Some(std::time::Duration::from_millis(1000)), nodes: None, asked: None };
+        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_millis(500)), hard: Some(std::time::Duration::from_millis(1000)), nodes: None, asked: None, mate: None };
         let (m, score) = search::search_position(&b, &[], limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         assert!(score >= search::MATE_BOUND);
         assert_eq!(format!("{}", cozy_chess::util::display_uci_move(&b, m.unwrap())), "d3d8");
@@ -217,7 +217,7 @@ mod tests {
         // White is clearly worse here; with swindles on it may pick a trickier move, but it must
         // still be legal and respect the hard time limit
         let b: Board = "5r1R/ppp2kp1/3p4/4npr1/4P3/2P4Q/PPq3PP/4R1K1 w - - 3 23".parse().unwrap();
-        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_millis(400)), hard: Some(std::time::Duration::from_millis(1200)), nodes: None, asked: None };
+        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_millis(400)), hard: Some(std::time::Duration::from_millis(1200)), nodes: None, asked: None, mate: None };
         let t = std::time::Instant::now();
         let (m, score) = search::search_position(&b, &[], limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         assert!(t.elapsed() < std::time::Duration::from_millis(1500), "took {:?}", t.elapsed());
@@ -528,7 +528,7 @@ mod tests {
             let mv = cozy_chess::util::parse_uci_move(&b, m).unwrap();
             b.play(mv);
         }
-        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_secs(30)), hard: Some(std::time::Duration::from_secs(30)), nodes: None, asked: None };
+        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_secs(30)), hard: Some(std::time::Duration::from_secs(30)), nodes: None, asked: None, mate: None };
         let (m, score) = search::search_position(&b, &[], limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         assert_eq!(format!("{}", cozy_chess::util::display_uci_move(&b, m.unwrap())), "d1c2", "score {}", score);
     }

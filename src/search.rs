@@ -2590,6 +2590,8 @@ pub struct Limits {
     /// The time the GUI asked for ("go movetime"), before the safety margin is taken off. The
     /// long-think features are switched on by this, so "movetime 4000" is a 4-second think.
     pub asked: Option<Duration>,
+    /// "go mate N": stop as soon as a mate in N moves or fewer is found.
+    pub mate: Option<i32>,
 }
 
 fn format_score(score: i32) -> String {
@@ -2623,7 +2625,7 @@ pub fn iterative_deepening(
     time_limit: Option<Duration>,
     stop: Arc<AtomicBool>,
 ) -> (Option<Move>, i32) {
-    let limits = Limits { depth: Some(max_depth as i32), soft: time_limit, hard: time_limit, nodes: None, asked: None };
+    let limits = Limits { depth: Some(max_depth as i32), soft: time_limit, hard: time_limit, nodes: None, asked: None, mate: None };
     search_position(board, history_hashes, limits, stop, false)
 }
 
@@ -2642,13 +2644,13 @@ pub fn search_position(
     stop: Arc<AtomicBool>,
     print_info: bool,
 ) -> (Option<Move>, i32) {
-    let infinite = limits.hard.is_none() && limits.soft.is_none() && limits.depth.is_none() && limits.nodes.is_none();
+    let infinite = limits.hard.is_none() && limits.soft.is_none() && limits.depth.is_none() && limits.nodes.is_none() && limits.mate.is_none();
     let first = INFINITE_LOOK_MS.load(Ordering::Relaxed);
     if !infinite || first <= 0 || !ROOT_FILTER.lock().unwrap().is_empty() {
         return search_position_inner(board, history_hashes, limits, stop, print_info);
     }
     let v = Duration::from_millis(first as u64);
-    let timed = Limits { depth: None, soft: Some(v), hard: Some(v), nodes: None, asked: None };
+    let timed = Limits { depth: None, soft: Some(v), hard: Some(v), nodes: None, asked: None, mate: None };
     let (bm1, sc1) = search_position_inner(board, history_hashes, timed, Arc::clone(&stop), print_info);
     if stop.load(Ordering::Relaxed) || bm1.is_none() {
         return (bm1, sc1);
@@ -2912,6 +2914,12 @@ fn search_position_inner(
             );
         }
 
+        if let Some(n) = limits.mate {
+            // "go mate N": a mate in N moves is a mate in 2N-1 plies
+            if best_score >= MATE_BOUND && MATE - best_score <= 2 * n - 1 {
+                break;
+            }
+        }
         if best_score.abs() >= MATE_BOUND && depth >= 8 && limits.soft.is_some() {
             // a forced mate was found deep enough; no need to keep thinking
             let mate_dist = MATE - best_score.abs();
@@ -3399,6 +3407,8 @@ fn search_position_inner(
             let nosac = GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0;
             let (slack, min_loss) = if nosac { (8, -200) } else { (4, -90) };
             if mate_plies <= 11 + (slack - 4) && see_ge(board, bm, min_loss) {
+                // "go mate N" asked for a mate in N moves: a prettier mate must not be longer
+                let slack = limits.mate.map_or(slack, |n| slack.min(2 * n - 1 - mate_plies).max(0));
                 let budget = limits
                     .hard
                     .map(|h| (h / 10).min(Duration::from_millis(300)))

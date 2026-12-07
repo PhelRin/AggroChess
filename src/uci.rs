@@ -499,42 +499,58 @@ pub fn uci_loop() {
                 let mut movestogo: Option<u64> = None;
                 let mut movetime = None;
                 let mut infinite = false;
+                // a clock or increment was sent: the GUI waits for a move in its own time
+                let mut clocked = false;
                 let mut searchmoves: Vec<cozy_chess::Move> = Vec::new();
                 let mut i = 1;
                 while i < tokens.len() {
                     let next = tokens.get(i + 1).copied().unwrap_or("");
+                    // A limit whose number cannot be read still limits: a value that is
+                    // missing, negative or not a number counts as the smallest one. Ignoring
+                    // it (as before) could turn "go depth abc" or "go movetime -1" into an
+                    // endless search that never answers.
+                    let num = || next.parse::<i64>().map(|v| v.max(0) as u64).unwrap_or(0);
                     match tokens[i] {
                         "infinite" => infinite = true,
                         "depth" => {
-                            limits.depth = next.parse().ok();
+                            limits.depth = Some(num().clamp(1, 1000) as i32);
                             i += 1;
                         }
                         "nodes" => {
-                            limits.nodes = next.parse().ok();
+                            limits.nodes = Some(num().max(1));
+                            i += 1;
+                        }
+                        "mate" => {
+                            limits.mate = Some(num().clamp(1, 1000) as i32);
                             i += 1;
                         }
                         "movetime" => {
-                            movetime = next.parse::<u64>().ok();
+                            movetime = Some(num());
                             i += 1;
                         }
                         "wtime" => {
-                            wtime = next.parse::<i64>().ok().map(|v| v.max(0) as u64);
+                            wtime = Some(num());
+                            clocked = true;
                             i += 1;
                         }
                         "btime" => {
-                            btime = next.parse::<i64>().ok().map(|v| v.max(0) as u64);
+                            btime = Some(num());
+                            clocked = true;
                             i += 1;
                         }
                         "winc" => {
-                            winc = next.parse().unwrap_or(0);
+                            winc = num();
+                            clocked = true;
                             i += 1;
                         }
                         "binc" => {
-                            binc = next.parse().unwrap_or(0);
+                            binc = num();
+                            clocked = true;
                             i += 1;
                         }
                         "movestogo" => {
-                            movestogo = next.parse().ok();
+                            movestogo = Some(num());
+                            clocked = true;
                             i += 1;
                         }
                         "searchmoves" => {
@@ -557,7 +573,7 @@ pub fn uci_loop() {
                 *search::ROOT_FILTER.lock().unwrap() = searchmoves.clone();
 
                 // Opening book (only for normal timed games / plain "go")
-                if own_book && limits.depth.is_none() && limits.nodes.is_none() && !infinite && searchmoves.is_empty() {
+                if own_book && limits.depth.is_none() && limits.nodes.is_none() && limits.mate.is_none() && !infinite && searchmoves.is_empty() {
                     if book.is_none() {
                         book = Some(Book::new(&book_path));
                     }
@@ -580,6 +596,9 @@ pub fn uci_loop() {
                     limits.asked = Some(Duration::from_millis(mt));
                 } else if !infinite {
                     let (time, inc) = if board.side_to_move() == Color::White { (wtime, winc) } else { (btime, binc) };
+                    // only the other side's clock (or only increments) came: our clock is
+                    // unknown, so play fast rather than think without end
+                    let time = if clocked { Some(time.unwrap_or(0)) } else { time };
                     if let Some(time) = time {
                         let avail = time.saturating_sub(move_overhead).max(1);
                         let mtg = movestogo.unwrap_or(30).clamp(1, 50);

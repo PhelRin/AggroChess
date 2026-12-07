@@ -93,3 +93,44 @@ fn fen_without_clocks_is_accepted() {
     e.send("position fen 4k3/8/8/8/8/8/8/R3K3 w Q -");
     assert_eq!(e.board_fen(), "4k3/8/8/8/8/8/8/R3K3 w Q - 0 1");
 }
+
+/// A quiet middlegame no opening book knows, so `go` really searches.
+const MIDDLEGAME: &str = "r2q1rk1/pp1bbppp/2n1pn2/3p4/3P4/2PBPN2/PP1N1PPP/R2QK2R w KQ - 4 10";
+
+#[test]
+fn go_with_unreadable_or_partial_limits_still_answers() {
+    // each of these used to start a search without any limit: no bestmove until "stop"
+    for go in [
+        "go depth abc",
+        "go depth -3",
+        "go movetime -1",
+        "go movetime x",
+        "go nodes x",
+        "go btime 1000 binc 10",
+        "go wtime abc winc 100",
+        "go winc 100 binc 100",
+    ] {
+        let mut e = Engine::start();
+        e.send(&format!("position fen {}", MIDDLEGAME));
+        e.send(go);
+        let lines = e.wait_for("bestmove", Duration::from_secs(10));
+        assert!(lines.is_some(), "no bestmove within 10 s after `{}`", go);
+    }
+}
+
+#[test]
+fn go_mate_stops_at_the_mate_and_keeps_to_its_length() {
+    // Re8# mates at once; Qd8+ Bxd8 Re8# is the sacrificial mate in two
+    let fen = "6k1/5ppp/5b2/8/8/3Q4/5PPP/4R1K1 w - - 0 1";
+    let mut e = Engine::start();
+    e.send(&format!("position fen {}", fen));
+    e.send("go mate 1");
+    let lines = e.wait_for("bestmove", Duration::from_secs(10)).expect("no bestmove after go mate 1");
+    // the prettier mate is a move longer than the mate in one that was asked for
+    assert_eq!(lines.last().unwrap(), "bestmove e1e8");
+    assert!(lines.iter().any(|l| l.contains("score mate 1 ")), "{:?}", lines);
+    e.send("go mate 2");
+    let lines = e.wait_for("bestmove", Duration::from_secs(10)).expect("no bestmove after go mate 2");
+    let bm = lines.last().unwrap();
+    assert!(bm == "bestmove e1e8" || bm == "bestmove d3d8", "{}", bm);
+}
