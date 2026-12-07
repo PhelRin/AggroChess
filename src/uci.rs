@@ -91,6 +91,14 @@ pub fn uci_loop() {
                 out!("uciok");
             }
             "isready" => {
+                // The one-off start-up work is done here, where the GUI waits for it: the hash
+                // table (128 MB, ~45 ms) and the opening book (~110 ms) used to be set up by the
+                // first "go", on the engine's own clock, so a fresh engine took ~130 ms over a
+                // "go movetime 20".
+                if own_book && book.is_none() {
+                    book = Some(Book::new(&book_path));
+                }
+                let _ = search::get_global_tt(search::TT_SIZE_MB.load(Ordering::Relaxed));
                 out!("readyok");
             }
             "setoption" => {

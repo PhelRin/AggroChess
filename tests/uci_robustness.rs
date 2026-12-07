@@ -182,3 +182,18 @@ fn a_book_path_that_is_a_directory_does_not_abort() {
     e.send("isready");
     assert!(e.wait_for("readyok", Duration::from_secs(5)).is_some());
 }
+
+#[test]
+fn isready_does_the_start_up_work_before_the_clock_runs() {
+    // the opening book (and the hash table) are set up before readyok, not in the first "go"
+    let mut e = Engine::start();
+    e.send("uci");
+    e.wait_for("uciok", Duration::from_secs(5)).unwrap();
+    e.send("isready");
+    let lines = e.wait_for("readyok", Duration::from_secs(10)).unwrap();
+    assert!(lines.iter().any(|l| l.contains("Loaded opening book")), "{:?}", lines);
+    e.send("position startpos");
+    e.send("go wtime 10000 btime 10000");
+    let lines = e.wait_for("bestmove", Duration::from_secs(10)).unwrap();
+    assert!(!lines.iter().any(|l| l.contains("Loaded opening book")), "{:?}", lines);
+}
