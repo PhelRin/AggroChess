@@ -62,11 +62,15 @@ pub fn uci_loop() {
 
     init_log();
     let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
+    let mut input = stdin.lock();
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match input.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = input_line(&raw);
         log_line(">>", line.trim_end());
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.is_empty() {
@@ -670,6 +674,18 @@ pub fn uci_loop() {
     let _ = io::stdout().flush();
 }
 
+/// One line of GUI input as text. A line that is not UTF-8 is read as Latin-1, as Windows GUIs
+/// send it (a book path with "ü" in it); such a line used to end the engine, as if the GUI had
+/// closed the pipe.
+fn input_line(raw: &[u8]) -> String {
+    let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.to_string(),
+        Err(_) => raw.iter().map(|&b| b as char).collect(),
+    }
+}
+
 /// The start board of a `position` command and the index of its first move token.
 pub fn parse_position(tokens: &[&str]) -> Result<(Board, Option<usize>), String> {
     match tokens.get(1).copied() {
@@ -834,6 +850,14 @@ mod tests {
         ] {
             assert!(fen(bad).is_err(), "{}", bad);
         }
+    }
+
+    #[test]
+    fn input_that_is_not_utf8_is_read_as_latin1() {
+        assert_eq!(input_line(b"isready\r\n"), "isready");
+        assert_eq!(input_line(b"go depth 3\n"), "go depth 3");
+        assert_eq!(input_line("setoption name BookPath value C:\\J\u{fc}rgen\\b.bin\n".as_bytes()), "setoption name BookPath value C:\\J\u{fc}rgen\\b.bin");
+        assert_eq!(input_line(b"setoption name BookPath value C:\\J\xfcrgen\\b.bin\n"), "setoption name BookPath value C:\\J\u{fc}rgen\\b.bin");
     }
 
     #[test]

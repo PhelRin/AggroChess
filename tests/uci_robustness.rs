@@ -159,3 +159,14 @@ fn end_of_input_stops_an_infinite_search_with_a_bestmove() {
     e.close_input();
     assert!(e.wait_for("bestmove", Duration::from_secs(5)).is_some(), "no bestmove after end of input");
 }
+
+#[test]
+fn a_line_that_is_not_utf8_does_not_end_the_engine() {
+    let mut e = Engine::start();
+    // a book path in a Windows code page: "J\xfcrgen" is "Jürgen" in Latin-1
+    let stdin = e.child.stdin.as_mut().unwrap();
+    stdin.write_all(b"setoption name BookPath value C:\\J\xfcrgen\\book.bin\n").unwrap();
+    stdin.flush().unwrap();
+    e.send("isready");
+    assert!(e.wait_for("readyok", Duration::from_secs(5)).is_some(), "the engine stopped reading after the line");
+}
