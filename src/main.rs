@@ -526,6 +526,22 @@ mod tests {
     }
 
     #[test]
+    fn the_other_sides_last_score_is_not_taken_as_ours() {
+        let _g = crate::eval::test_lock();
+        use std::sync::atomic::Ordering;
+        search::GAME_SACS[1].store(0, Ordering::Relaxed);
+        // White, a queen up, searches: its score is far above WIN_SAC_AT
+        let (_, score) = depth_search("6k1/5ppp/8/8/8/8/5PPP/3Q2K1 w - - 0 30", 6);
+        assert!(score >= 400, "{}", score);
+        // the next search is for Black, a queen down: Black must not play as the side that wins
+        let black: Board = "6k1/5ppp/8/8/8/8/5PPP/3Q2K1 b - - 0 30".parse().unwrap();
+        let p = search::sac_params_for(&black);
+        search::LAST_SCORE.store(0, Ordering::Relaxed);
+        search::LAST_OBJ.store(0, Ordering::Relaxed);
+        assert!(!p.win, "{:?}", p);
+    }
+
+    #[test]
     fn sealed_wall_is_a_draw() {
         let _g = crate::eval::test_lock();
         // the end of Friedel's study: Black has two rooks and a bishop more, but the rammed pawn

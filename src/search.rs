@@ -665,6 +665,16 @@ pub static GAME_SACS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 pub static LAST_SCORE: AtomicI32 = AtomicI32::new(0);
 /// The same without the sacrifice bonus: what the engine objectively thought of its last move.
 pub static LAST_OBJ: AtomicI32 = AtomicI32::new(0);
+/// The side to move in that search (0 White, 1 Black). Read the two scores with `last_scores`.
+pub static LAST_SIDE: AtomicI32 = AtomicI32::new(0);
+
+/// LAST_SCORE and LAST_OBJ from `stm`'s point of view. They were read as the engine's own
+/// scores even when the previous search was for the other side (analysis stepping through a
+/// game, or one engine playing both sides): a side a queen down then took itself for winning.
+pub fn last_scores(stm: Color) -> (i32, i32) {
+    let (score, obj) = (LAST_SCORE.load(Ordering::Relaxed), LAST_OBJ.load(Ordering::Relaxed));
+    if LAST_SIDE.load(Ordering::Relaxed) == stm as i32 { (score, obj) } else { (-score, -obj) }
+}
 /// Every game should have a sacrifice: until AggroChess has made one, its appetite grows with
 /// every move, and faster when the game is already decided.
 pub static SAC_PRESSURE: AtomicBool = AtomicBool::new(true);
@@ -703,12 +713,13 @@ pub fn sac_params_for(board: &Board) -> SacParams {
     if p.bonus <= 0 || !SAC_PRESSURE.load(Ordering::Relaxed) {
         return p;
     }
+    let (last_score, last_obj) = last_scores(board.side_to_move());
     if GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) > 0 {
         // The game already has its sacrifice: from now on a sacrifice has to be (nearly)
         // sound on its own merits, so the appetite drops to the after-sacrifice level.
         let after = AFTER_SAC_BONUS.load(Ordering::Relaxed);
         let ago = LAST_SAC_AGO[board.side_to_move() as usize].load(Ordering::Relaxed);
-        if ago <= CHAIN_MOVES.load(Ordering::Relaxed) && LAST_OBJ.load(Ordering::Relaxed) >= CHAIN_MIN.load(Ordering::Relaxed) {
+        if ago <= CHAIN_MOVES.load(Ordering::Relaxed) && last_obj >= CHAIN_MIN.load(Ordering::Relaxed) {
             // we sacrificed a move or two ago and the attack is working (our last search
             // already liked the position): the next sacrifice continues the chain
             p.bonus = p.bonus.max(p.chain);
@@ -725,17 +736,17 @@ pub fn sac_params_for(board: &Board) -> SacParams {
     if GIVE_BACK.load(Ordering::Relaxed)
         && board.fullmove_number() >= 16
         && eval::material_balance(board, board.side_to_move()) >= 200
-        && LAST_SCORE.load(Ordering::Relaxed) < WIN_SAC_AT.load(Ordering::Relaxed)
+        && last_score < WIN_SAC_AT.load(Ordering::Relaxed)
     {
         p.any = true;
         p.win = true;
         p.floor = p.floor.max(-100);
     }
     let moves = board.fullmove_number() as i32 - PRESSURE_START.load(Ordering::Relaxed);
-    let last = LAST_SCORE.load(Ordering::Relaxed).abs();
+    let last = last_score.abs();
     // a decided game ends soon (and a sacrifice costs little there): hurry
     // (a won game owes its sacrifice from +4 on: the quick wins were the games that ended without one)
-    let decided = if last >= 600 || LAST_SCORE.load(Ordering::Relaxed) >= WIN_SAC_AT.load(Ordering::Relaxed).max(1) { 30 } else if last >= 300 { 12 } else { 0 };
+    let decided = if last >= 600 || last_score >= WIN_SAC_AT.load(Ordering::Relaxed).max(1) { 30 } else if last >= 300 { 12 } else { 0 };
     let t = (moves.max(0) + decided).min(30);
     if t == 0 {
         return p;
@@ -744,7 +755,7 @@ pub fn sac_params_for(board: &Board) -> SacParams {
     p.bonus += step * t;
     p.floor -= step * t * 2 / 3;
     // when already well behind, every line scores below the usual floor: measure from where we are
-    let own = LAST_SCORE.load(Ordering::Relaxed);
+    let own = last_score;
     if own < 0 {
         p.floor = p.floor.min(own - 250);
     }
@@ -762,7 +773,7 @@ pub fn sac_params_for(board: &Board) -> SacParams {
         p.floor = p.floor.max(WIN_SAC_FLOOR.load(Ordering::Relaxed));
         // far ahead, the evaluation is stretched and every give-away costs more than its
         // material: let the sacrifice spend part of the margin above the floor
-        let obj = LAST_OBJ.load(Ordering::Relaxed);
+        let obj = last_obj;
         if WIN_SAC_NOW.load(Ordering::Relaxed) && obj > p.floor && obj < MATE_BOUND {
             p.bonus = p.bonus.max(((obj - p.floor) * 3 / 5).min(2000));
         }
@@ -3504,6 +3515,7 @@ fn search_position_inner(
             }
         }
     }
+    LAST_SIDE.store(board.side_to_move() as i32, Ordering::Relaxed);
     LAST_SCORE.store(best_score, Ordering::Relaxed);
     LAST_OBJ.store(if best_score.abs() < MATE_BOUND { best_score - s.root_best_sb } else { best_score }, Ordering::Relaxed);
     (best_move, best_score)
