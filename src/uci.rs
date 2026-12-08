@@ -633,8 +633,7 @@ pub fn uci_loop() {
                 let stop_clone = Arc::clone(&stop_flag);
                 let hist = history_hashes.clone();
                 stop_flag.store(false, Ordering::Relaxed);
-                search_thread = Some(
-                    std::thread::Builder::new()
+                let spawned = std::thread::Builder::new()
                         .stack_size(SEARCH_STACK)
                         .spawn(move || {
                             let (best, _) = search::search_position(&search_board, &hist, limits, Arc::clone(&stop_clone), true);
@@ -650,9 +649,22 @@ pub fn uci_loop() {
                                 None => out!("bestmove 0000"),
                             }
                             let _ = io::stdout().flush();
-                        })
-                        .expect("failed to spawn search thread"),
-                );
+                        });
+                match spawned {
+                    Ok(h) => search_thread = Some(h),
+                    Err(e) => {
+                        // No thread for the search (memory limit): answer from a depth-1 search
+                        // here rather than abort (panic = "abort") and lose on time.
+                        out!("info string could not start the search thread ({}), playing a depth-1 move", e);
+                        let quick = Limits { depth: Some(1), ..Default::default() };
+                        let (best, _) = search::search_position(&board, &history_hashes, quick, Arc::new(AtomicBool::new(false)), false);
+                        match best {
+                            Some(mv) => out!("bestmove {}", cozy_chess::util::display_uci_move(&board, mv)),
+                            None => out!("bestmove 0000"),
+                        }
+                        search_open_ended = false;
+                    }
+                }
             }
             "stop" => {
                 stop_and_join(&stop_flag, &mut search_thread);

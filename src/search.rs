@@ -2454,6 +2454,23 @@ fn sub_search_ex(tt: &Arc<TranspositionTable>, board: &Board, hist: &[u64], sac:
 /// Runs `job(i)` for every i in 0..n on `threads` threads (this one included), each thread
 /// taking the next index when it is free. The results come back in index order. The other
 /// threads see the same GUI stop as this one.
+/// Starts a search thread with the deep-recursion stack. When the system will not give
+/// another thread (a memory limit, a 32-bit address space: each thread reserves 64 MB of stack)
+/// this returns None and the caller goes on with the threads it has. It used to `expect`, and
+/// with panic = "abort" one helper the system refused ended the whole engine mid-game.
+pub fn spawn_search_thread<F: FnOnce() + Send + 'static>(f: F) -> Option<std::thread::JoinHandle<()>> {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    match std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(f) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                out!("info string could not start another search thread ({}), searching with fewer", e);
+            }
+            None
+        }
+    }
+}
+
 fn run_parallel<T: Send + 'static>(n: usize, threads: usize, job: Arc<dyn Fn(usize) -> T + Send + Sync>) -> Vec<Option<T>> {
     let results: Arc<Mutex<Vec<Option<T>>>> = Arc::new(Mutex::new((0..n).map(|_| None).collect()));
     let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2475,11 +2492,13 @@ fn run_parallel<T: Send + 'static>(n: usize, threads: usize, job: Arc<dyn Fn(usi
     for _ in 1..threads.min(n).max(1) {
         let w = Arc::clone(&work);
         let ps = ps.clone();
-        let builder = std::thread::Builder::new().stack_size(64 * 1024 * 1024);
-        handles.push(builder.spawn(move || {
+        let Some(handle) = spawn_search_thread(move || {
             PARENT_STOP.with(|p| *p.borrow_mut() = ps);
             w();
-        }).expect("failed to spawn look thread"));
+        }) else {
+            break;
+        };
+        handles.push(handle);
     }
     work();
     for h in handles {
@@ -2872,8 +2891,7 @@ fn search_position_inner(
         let tt = Arc::clone(&tt);
         let stop = Arc::clone(&stop);
         let nodes = Arc::clone(&nodes);
-        let builder = std::thread::Builder::new().stack_size(64 * 1024 * 1024);
-        handles.push(builder.spawn(move || {
+        let Some(handle) = spawn_search_thread(move || {
             let mut s = Searcher::new(tt, stop, nodes, false);
             s.sac = sac;
             s.hashes = h;
@@ -2885,7 +2903,10 @@ fn search_position_inner(
                 score = aspiration(&mut s, &b, d, score);
                 d += 1;
             }
-        }).expect("failed to spawn helper thread"));
+        }) else {
+            break;
+        };
+        handles.push(handle);
     }
 
     let mut best_move = Some(ROOT_FILTER.lock().unwrap().first().copied().unwrap_or(root_moves[0]));
@@ -3354,8 +3375,7 @@ fn search_position_inner(
                 for ht in 1..num_threads {
                     let (b, h, tt, st) = (board.clone(), s.hashes.clone(), Arc::clone(&look_tt), Arc::clone(&look_stop));
                     let ps = parent_stop();
-                    let builder = std::thread::Builder::new().stack_size(64 * 1024 * 1024);
-                    look_helpers.push(builder.spawn(move || {
+                    let Some(handle) = spawn_search_thread(move || {
                         PARENT_STOP.with(|p| *p.borrow_mut() = ps.clone());
                         let mut u = Searcher::new(tt, st, Arc::new(AtomicU64::new(0)), false);
                         u.parent_stop = ps;
@@ -3370,7 +3390,10 @@ fn search_position_inner(
                             score = aspiration(&mut u, &b, d, score);
                             d += 1;
                         }
-                    }).expect("failed to spawn look helper"));
+                    }) else {
+                        break;
+                    };
+                    look_helpers.push(handle);
                 }
                 let mut sc = 0;
                 let mut last = None;

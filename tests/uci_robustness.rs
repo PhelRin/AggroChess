@@ -197,3 +197,27 @@ fn isready_does_the_start_up_work_before_the_clock_runs() {
     let lines = e.wait_for("bestmove", Duration::from_secs(10)).unwrap();
     assert!(!lines.iter().any(|l| l.contains("Loaded opening book")), "{:?}", lines);
 }
+
+/// Every search thread reserves a 64 MB stack: under a 3 GB address-space limit (or on a 32-bit
+/// system) 64 threads cannot all start. The engine used to abort when one helper failed.
+#[cfg(unix)]
+#[test]
+fn threads_the_system_refuses_do_not_abort_the_engine() {
+    let mut e = Engine::start_with(|c| {
+        let path = engine_path();
+        *c = Command::new("sh");
+        c.args(["-c", "ulimit -v 3000000 && exec \"$0\"", &path])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        c
+    });
+    e.send("setoption name Threads value 64");
+    e.send("isready");
+    e.wait_for("readyok", Duration::from_secs(10)).expect("engine did not start under the limit");
+    e.send(&format!("position fen {}", MIDDLEGAME));
+    e.send("go movetime 500");
+    assert!(e.wait_for("bestmove", Duration::from_secs(10)).is_some(), "no bestmove: the engine died");
+    e.send("isready");
+    assert!(e.wait_for("readyok", Duration::from_secs(5)).is_some());
+}
