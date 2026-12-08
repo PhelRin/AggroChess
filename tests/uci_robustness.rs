@@ -198,26 +198,24 @@ fn isready_does_the_start_up_work_before_the_clock_runs() {
     assert!(!lines.iter().any(|l| l.contains("Loaded opening book")), "{:?}", lines);
 }
 
-/// Every search thread reserves a 64 MB stack: under a 3 GB address-space limit (or on a 32-bit
-/// system) 64 threads cannot all start. The engine used to abort when one helper failed.
-#[cfg(unix)]
+/// A thread the system refuses (a memory limit, a 32-bit address space: each search thread
+/// reserves a 64 MB stack) used to abort the engine. `ulimit -v 3000000` with Threads 64 shows
+/// it on v4.7.0, but under such a limit the heap of the threads that did start also runs out at
+/// random, so the test refuses threads through the engine's test hook instead.
 #[test]
 fn threads_the_system_refuses_do_not_abort_the_engine() {
-    let mut e = Engine::start_with(|c| {
-        let path = engine_path();
-        *c = Command::new("sh");
-        c.args(["-c", "ulimit -v 3000000 && exec \"$0\"", &path])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        c
-    });
-    e.send("setoption name Threads value 64");
+    let mut e = Engine::start_with(|c| c.env("AGGRO_TEST_SPAWN_LIMIT", "2"));
+    e.send("setoption name Threads value 8");
     e.send("isready");
-    e.wait_for("readyok", Duration::from_secs(10)).expect("engine did not start under the limit");
-    e.send(&format!("position fen {}", MIDDLEGAME));
-    e.send("go movetime 500");
-    assert!(e.wait_for("bestmove", Duration::from_secs(10)).is_some(), "no bestmove: the engine died");
+    e.wait_for("readyok", Duration::from_secs(10)).expect("engine did not start");
+    // a long think in a lost position also runs the rescue look, which starts threads of its own
+    let mut all = Vec::new();
+    for (fen, go) in [(MIDDLEGAME, "go movetime 500"), ("8/1k6/4p3/5p1p/1p6/1p4B1/pP6/K6n w - - 0 4", "go movetime 4500")] {
+        e.send(&format!("position fen {}", fen));
+        e.send(go);
+        all.extend(e.wait_for("bestmove", Duration::from_secs(15)).expect("no bestmove: the engine died"));
+    }
+    assert!(all.iter().any(|l| l.contains("could not start another search thread")));
     e.send("isready");
     assert!(e.wait_for("readyok", Duration::from_secs(5)).is_some());
 }

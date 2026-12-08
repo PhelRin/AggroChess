@@ -2458,9 +2458,20 @@ fn sub_search_ex(tt: &Arc<TranspositionTable>, board: &Board, hist: &[u64], sac:
 /// another thread (a memory limit, a 32-bit address space: each thread reserves 64 MB of stack)
 /// this returns None and the caller goes on with the threads it has. It used to `expect`, and
 /// with panic = "abort" one helper the system refused ended the whole engine mid-game.
+///
+/// AGGRO_TEST_SPAWN_LIMIT=n (a test hook) refuses every thread after the first n, so the tests
+/// can check this path; a real refusal (ulimit -v) also exhausts the heap at random.
 pub fn spawn_search_thread<F: FnOnce() + Send + 'static>(f: F) -> Option<std::thread::JoinHandle<()>> {
     static WARNED: AtomicBool = AtomicBool::new(false);
-    match std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(f) {
+    static SPAWNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| std::env::var("AGGRO_TEST_SPAWN_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX));
+    let spawned = if SPAWNED.fetch_add(1, Ordering::Relaxed) >= limit {
+        Err(std::io::Error::other("refused by AGGRO_TEST_SPAWN_LIMIT"))
+    } else {
+        std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(f)
+    };
+    match spawned {
         Ok(h) => Some(h),
         Err(e) => {
             if !WARNED.swap(true, Ordering::Relaxed) {
