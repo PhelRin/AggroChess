@@ -468,6 +468,8 @@ pub fn uci_loop() {
                 let mut movers = Vec::new();
                 // the square each move captured on (None: not a capture), to tell a trade from a sacrifice
                 let mut caps: Vec<Option<cozy_chess::Square>> = Vec::new();
+                // material each move gained by promoting (queen: 800)
+                let mut promos: Vec<i32> = Vec::new();
                 if let Some(start) = moves_index {
                     for &mv_str in &tokens[start.min(tokens.len())..] {
                         match cozy_chess::util::parse_uci_move(&board, mv_str) {
@@ -476,6 +478,7 @@ pub fn uci_loop() {
                                 let takes = board.color_on(mv.to) == Some(!board.side_to_move())
                                     || (board.piece_on(mv.from) == Some(cozy_chess::Piece::Pawn) && mv.from.file() != mv.to.file());
                                 caps.push(if takes { Some(mv.to) } else { None });
+                                promos.push(mv.promotion.map_or(0, |p| SAC_VAL[p as usize] - SAC_VAL[0]));
                                 board.play_unchecked(mv);
                                 history_hashes.push(board.hash());
                                 mat_hist.push(sac_material(&board));
@@ -487,7 +490,7 @@ pub fn uci_loop() {
                         }
                     }
                 }
-                let (sacs, last_sac) = count_sacrifices_ex(&mat_hist, &movers, &caps);
+                let (sacs, last_sac) = count_sacrifices_ex(&mat_hist, &movers, &caps, &promos);
                 search::GAME_SACS[0].store(sacs[0], Ordering::Relaxed);
                 search::GAME_SACS[1].store(sacs[1], Ordering::Relaxed);
                 for side in 0..2 {
@@ -752,11 +755,12 @@ pub fn parse_fen(fields: &[&str]) -> Result<Board, String> {
 }
 
 /// Material from White's point of view (pawn 100, knight 320, bishop 330, rook 500, queen 900).
+const SAC_VAL: [i32; 6] = [100, 320, 330, 500, 900, 0];
+
 fn sac_material(board: &Board) -> i32 {
-    const VAL: [i32; 6] = [100, 320, 330, 500, 900, 0];
     let mut s = 0;
     for p in cozy_chess::Piece::ALL {
-        s += VAL[p as usize]
+        s += SAC_VAL[p as usize]
             * (board.colored_pieces(cozy_chess::Color::White, p).len() as i32
                 - board.colored_pieces(cozy_chess::Color::Black, p).len() as i32);
     }
@@ -770,20 +774,23 @@ fn sac_material(board: &Board) -> i32 {
 /// two pawns; not a single pawn. One case is taken out: the reply was a capture and the
 /// mover's next move takes back on the same square and is within 1.5 pawns again. That is a
 /// trade the opponent started. Material won back any other way (a fork, a discovered attack,
-/// a mating net), however soon, leaves it a sacrifice.
+/// a mating net), however soon, leaves it a sacrifice. The opponent's reply promoting a pawn
+/// is not material the mover gave: the promotion's gain is left out of that reply.
 /// `mat_hist[k]` is the material before move `k`, `movers[k]` who made it, `caps[k]` the
-/// square it captured on.
-pub fn count_sacrifices(mat_hist: &[i32], movers: &[cozy_chess::Color], caps: &[Option<cozy_chess::Square>]) -> [i32; 2] {
-    count_sacrifices_ex(mat_hist, movers, caps).0
+/// square it captured on, `promos[k]` the material it gained by promoting.
+pub fn count_sacrifices(mat_hist: &[i32], movers: &[cozy_chess::Color], caps: &[Option<cozy_chess::Square>], promos: &[i32]) -> [i32; 2] {
+    count_sacrifices_ex(mat_hist, movers, caps, promos).0
 }
 
 /// Is move `k` a sacrifice by `sign`'s side (see `count_sacrifices`)?
-fn is_sacrifice(mat_hist: &[i32], caps: &[Option<cozy_chess::Square>], k: usize, sign: i32) -> bool {
+fn is_sacrifice(mat_hist: &[i32], caps: &[Option<cozy_chess::Square>], promos: &[i32], k: usize, sign: i32) -> bool {
     if k + 2 >= mat_hist.len() {
         return false;
     }
     let before = mat_hist[k] * sign;
-    if mat_hist[k + 2] * sign > before - 150 {
+    // a quiet move answered by a promotion used to count as giving the queen away
+    let promoted = promos.get(k + 1).copied().unwrap_or(0);
+    if mat_hist[k + 2] * sign + promoted > before - 150 {
         return false;
     }
     let traded = k + 3 < mat_hist.len() && caps[k + 1].is_some() && caps[k + 2] == caps[k + 1] && mat_hist[k + 3] * sign > before - 150;
@@ -791,7 +798,7 @@ fn is_sacrifice(mat_hist: &[i32], caps: &[Option<cozy_chess::Square>], k: usize,
 }
 
 /// Sacrifices per side, and for each side the ply index of its latest sacrifice (-1: none).
-pub fn count_sacrifices_ex(mat_hist: &[i32], movers: &[cozy_chess::Color], caps: &[Option<cozy_chess::Square>]) -> ([i32; 2], [i64; 2]) {
+pub fn count_sacrifices_ex(mat_hist: &[i32], movers: &[cozy_chess::Color], caps: &[Option<cozy_chess::Square>], promos: &[i32]) -> ([i32; 2], [i64; 2]) {
     let mut sacs = [0; 2];
     let mut last = [-1i64; 2];
     // each side on its own, so one side's sacrifice never hides the other's
@@ -799,12 +806,12 @@ pub fn count_sacrifices_ex(mat_hist: &[i32], movers: &[cozy_chess::Color], caps:
         let sign = if side == cozy_chess::Color::White { 1 } else { -1 };
         let mut k = 0;
         while k < movers.len() {
-            if movers[k] == side && is_sacrifice(mat_hist, caps, k, sign) {
+            if movers[k] == side && is_sacrifice(mat_hist, caps, promos, k, sign) {
                 sacs[side as usize] += 1;
                 last[side as usize] = k as i64;
                 // a follow-up sacrifice on the mover's next move is part of the same
                 // sequence: it extends the chain (latest sacrifice) without a new count
-                if k + 2 < movers.len() && is_sacrifice(mat_hist, caps, k + 2, sign) {
+                if k + 2 < movers.len() && is_sacrifice(mat_hist, caps, promos, k + 2, sign) {
                     last[side as usize] = (k + 2) as i64;
                 }
                 k += 4;

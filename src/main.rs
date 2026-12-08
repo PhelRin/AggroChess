@@ -643,7 +643,7 @@ mod nnue_tests {
     fn sacrifice_count_takes_the_exchange_and_the_sham_sacrifice_but_not_a_trade() {
         let _g = crate::eval::test_lock();
         use cozy_chess::{Color::*, Square};
-        let count = |mat: &[i32], caps: &[Option<Square>]| crate::uci::count_sacrifices(mat, &[White, Black, White, Black], caps)[0];
+        let count = |mat: &[i32], caps: &[Option<Square>]| crate::uci::count_sacrifices(mat, &[White, Black, White, Black], caps, &[0; 4])[0];
         // rook takes knight, pawn takes rook: the exchange is a sacrifice
         assert_eq!(count(&[0, 320, -180, -180, -180], &[Some(Square::E5), Some(Square::E5), None, None]), 1);
         // a quiet move, the opponent takes a knight, we take back on the same square: a trade
@@ -652,5 +652,22 @@ mod nnue_tests {
         assert_eq!(count(&[0, 100, -220, 280, 280], &[Some(Square::F7), Some(Square::F7), Some(Square::A8), None]), 1);
         // a single pawn is not counted
         assert_eq!(count(&[0, 0, -100, -100, -100], &[None, Some(Square::E4), None, None]), 0);
+    }
+
+    #[test]
+    fn the_opponent_promoting_is_not_our_sacrifice() {
+        let _g = crate::eval::test_lock();
+        use cozy_chess::Color::*;
+        // position fen 8/8/8/8/8/k7/p7/7K w - - 0 1 moves h1g2 a2a1q: White did not give a queen away
+        let sacs = crate::uci::count_sacrifices(&[-100, -100, -900], &[White, Black], &[None, None], &[0, 800]);
+        assert_eq!(sacs, [0, 0]);
+        // ...but a rook lost to a pawn that takes it and promotes is lost, even when the new queen is taken back
+        let sacs = crate::uci::count_sacrifices(
+            &[0, 0, -1300, -400, -400],
+            &[White, Black, White, Black],
+            &[None, Some(cozy_chess::Square::A1), Some(cozy_chess::Square::A1), None],
+            &[0, 800, 0, 0],
+        );
+        assert_eq!(sacs, [1, 0]);
     }
 }
