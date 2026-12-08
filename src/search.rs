@@ -1307,6 +1307,17 @@ impl Searcher {
         }
     }
 
+    /// The 50-move rule and a lack of mating material end the game in a draw, but not when
+    /// the move that got there gave checkmate: the mate stands (FIDE 9.3, 9.6). Checking for
+    /// it costs a move generation only in a draw that is in check.
+    fn draw_or_mated(&self, board: &Board, ply: usize) -> i32 {
+        if !board.checkers().is_empty() && !board.generate_moves(|_| true) {
+            -MATE + ply as i32
+        } else {
+            self.draw_score(board)
+        }
+    }
+
     #[inline]
     fn draw_score(&self, board: &Board) -> i32 {
         let c = CONTEMPT.load(Ordering::Relaxed);
@@ -1502,8 +1513,11 @@ impl Searcher {
             if self.stop.load(Ordering::Relaxed) {
                 return 0;
             }
-            if board.halfmove_clock() >= 100 || self.is_repetition(board) || eval::is_insufficient_material(board) {
+            if self.is_repetition(board) {
                 return self.draw_score(board);
+            }
+            if board.halfmove_clock() >= 100 || eval::is_insufficient_material(board) {
+                return self.draw_or_mated(board, ply);
             }
             if ply >= MAX_PLY - 2 {
                 return if in_check { 0 } else { self.static_eval(board, ply) };
@@ -2170,7 +2184,7 @@ impl Searcher {
         }
         self.ensure_acc(board, ply);
         if eval::is_insufficient_material(board) {
-            return self.draw_score(board);
+            return self.draw_or_mated(board, ply);
         }
 
         let hash = board.hash();

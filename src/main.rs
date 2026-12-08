@@ -500,6 +500,31 @@ mod tests {
         eval::set_engine_color(None);
     }
 
+    fn depth_search(fen: &str, depth: i32) -> (String, i32) {
+        let b: Board = fen.parse().unwrap();
+        let limits = search::Limits { depth: Some(depth), ..Default::default() };
+        let (m, score) = search::search_position(&b, &[], limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
+        (format!("{}", cozy_chess::util::display_uci_move(&b, m.unwrap())), score)
+    }
+
+    #[test]
+    fn mate_on_the_hundredth_half_move_is_a_mate() {
+        let _g = crate::eval::test_lock();
+        // Ra8# reaches the 50-move limit with checkmate: the mate stands
+        let (m, score) = depth_search("7k/8/6K1/8/8/8/8/R7 w - - 99 80", 6);
+        assert_eq!(m, "a1a8");
+        assert_eq!(score, search::MATE - 1);
+    }
+
+    #[test]
+    fn mate_with_a_minor_against_a_minor_is_a_mate() {
+        let _g = crate::eval::test_lock();
+        // bishop against knight is "insufficient material", yet Bb7 mates (the knight boxes in its king)
+        let (m, score) = depth_search("knB5/8/1K6/8/8/8/8/8 w - - 0 1", 6);
+        assert_eq!(m, "c8b7");
+        assert_eq!(score, search::MATE - 1);
+    }
+
     #[test]
     fn sealed_wall_is_a_draw() {
         let _g = crate::eval::test_lock();
