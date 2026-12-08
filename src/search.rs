@@ -665,6 +665,44 @@ pub static GAME_SACS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 pub static LAST_SCORE: AtomicI32 = AtomicI32::new(0);
 /// The same without the sacrifice bonus: what the engine objectively thought of its last move.
 pub static LAST_OBJ: AtomicI32 = AtomicI32::new(0);
+/// The side to move in that search (0 White, 1 Black). Read the two scores with `last_scores`.
+pub static LAST_SIDE: AtomicI32 = AtomicI32::new(0);
+
+/// What a search leaves for the next one: (LAST_SCORE, LAST_OBJ, LAST_SIDE).
+pub fn last_state() -> (i32, i32, i32) {
+    (LAST_SCORE.load(Ordering::Relaxed), LAST_OBJ.load(Ordering::Relaxed), LAST_SIDE.load(Ordering::Relaxed))
+}
+
+pub fn set_last_state((score, obj, side): (i32, i32, i32)) {
+    LAST_SCORE.store(score, Ordering::Relaxed);
+    LAST_OBJ.store(obj, Ordering::Relaxed);
+    LAST_SIDE.store(side, Ordering::Relaxed);
+}
+
+/// The reply to expect after `best` (for "bestmove ... ponder ..."): the second move of the
+/// last principal variation when it starts with `best`, else the hash table's move.
+pub fn ponder_move(board: &Board, best: Move) -> Option<Move> {
+    let mut child = board.clone();
+    if !board.is_legal(best) {
+        return None;
+    }
+    child.play_unchecked(best);
+    let pv = LAST_PV.lock().unwrap().clone();
+    let from_pv = if pv.len() >= 2 && pv[0] == best { Some(pv[1]) } else { None };
+    let candidate = from_pv.or_else(|| {
+        let tt = GLOBAL_TT.read().ok()?.as_ref().map(Arc::clone)?;
+        tt.probe(child.hash()).and_then(|e| e.mv)
+    })?;
+    child.is_legal(candidate).then_some(candidate)
+}
+
+/// LAST_SCORE and LAST_OBJ from `stm`'s point of view. They were read as the engine's own
+/// scores even when the previous search was for the other side (analysis stepping through a
+/// game, or one engine playing both sides): a side a queen down then took itself for winning.
+pub fn last_scores(stm: Color) -> (i32, i32) {
+    let (score, obj) = (LAST_SCORE.load(Ordering::Relaxed), LAST_OBJ.load(Ordering::Relaxed));
+    if LAST_SIDE.load(Ordering::Relaxed) == stm as i32 { (score, obj) } else { (-score, -obj) }
+}
 /// Every game should have a sacrifice: until AggroChess has made one, its appetite grows with
 /// every move, and faster when the game is already decided.
 pub static SAC_PRESSURE: AtomicBool = AtomicBool::new(true);
@@ -703,12 +741,13 @@ pub fn sac_params_for(board: &Board) -> SacParams {
     if p.bonus <= 0 || !SAC_PRESSURE.load(Ordering::Relaxed) {
         return p;
     }
+    let (last_score, last_obj) = last_scores(board.side_to_move());
     if GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) > 0 {
         // The game already has its sacrifice: from now on a sacrifice has to be (nearly)
         // sound on its own merits, so the appetite drops to the after-sacrifice level.
         let after = AFTER_SAC_BONUS.load(Ordering::Relaxed);
         let ago = LAST_SAC_AGO[board.side_to_move() as usize].load(Ordering::Relaxed);
-        if ago <= CHAIN_MOVES.load(Ordering::Relaxed) && LAST_OBJ.load(Ordering::Relaxed) >= CHAIN_MIN.load(Ordering::Relaxed) {
+        if ago <= CHAIN_MOVES.load(Ordering::Relaxed) && last_obj >= CHAIN_MIN.load(Ordering::Relaxed) {
             // we sacrificed a move or two ago and the attack is working (our last search
             // already liked the position): the next sacrifice continues the chain
             p.bonus = p.bonus.max(p.chain);
@@ -725,17 +764,17 @@ pub fn sac_params_for(board: &Board) -> SacParams {
     if GIVE_BACK.load(Ordering::Relaxed)
         && board.fullmove_number() >= 16
         && eval::material_balance(board, board.side_to_move()) >= 200
-        && LAST_SCORE.load(Ordering::Relaxed) < WIN_SAC_AT.load(Ordering::Relaxed)
+        && last_score < WIN_SAC_AT.load(Ordering::Relaxed)
     {
         p.any = true;
         p.win = true;
         p.floor = p.floor.max(-100);
     }
     let moves = board.fullmove_number() as i32 - PRESSURE_START.load(Ordering::Relaxed);
-    let last = LAST_SCORE.load(Ordering::Relaxed).abs();
+    let last = last_score.abs();
     // a decided game ends soon (and a sacrifice costs little there): hurry
     // (a won game owes its sacrifice from +4 on: the quick wins were the games that ended without one)
-    let decided = if last >= 600 || LAST_SCORE.load(Ordering::Relaxed) >= WIN_SAC_AT.load(Ordering::Relaxed).max(1) { 30 } else if last >= 300 { 12 } else { 0 };
+    let decided = if last >= 600 || last_score >= WIN_SAC_AT.load(Ordering::Relaxed).max(1) { 30 } else if last >= 300 { 12 } else { 0 };
     let t = (moves.max(0) + decided).min(30);
     if t == 0 {
         return p;
@@ -744,7 +783,7 @@ pub fn sac_params_for(board: &Board) -> SacParams {
     p.bonus += step * t;
     p.floor -= step * t * 2 / 3;
     // when already well behind, every line scores below the usual floor: measure from where we are
-    let own = LAST_SCORE.load(Ordering::Relaxed);
+    let own = last_score;
     if own < 0 {
         p.floor = p.floor.min(own - 250);
     }
@@ -762,7 +801,7 @@ pub fn sac_params_for(board: &Board) -> SacParams {
         p.floor = p.floor.max(WIN_SAC_FLOOR.load(Ordering::Relaxed));
         // far ahead, the evaluation is stretched and every give-away costs more than its
         // material: let the sacrifice spend part of the margin above the floor
-        let obj = LAST_OBJ.load(Ordering::Relaxed);
+        let obj = last_obj;
         if WIN_SAC_NOW.load(Ordering::Relaxed) && obj > p.floor && obj < MATE_BOUND {
             p.bonus = p.bonus.max(((obj - p.floor) * 3 / 5).min(2000));
         }
@@ -1307,6 +1346,17 @@ impl Searcher {
         }
     }
 
+    /// The 50-move rule and a lack of mating material end the game in a draw, but not when
+    /// the move that got there gave checkmate: the mate stands (FIDE 9.3, 9.6). Checking for
+    /// it costs a move generation only in a draw that is in check.
+    fn draw_or_mated(&self, board: &Board, ply: usize) -> i32 {
+        if !board.checkers().is_empty() && !board.generate_moves(|_| true) {
+            -MATE + ply as i32
+        } else {
+            self.draw_score(board)
+        }
+    }
+
     #[inline]
     fn draw_score(&self, board: &Board) -> i32 {
         let c = CONTEMPT.load(Ordering::Relaxed);
@@ -1502,8 +1552,11 @@ impl Searcher {
             if self.stop.load(Ordering::Relaxed) {
                 return 0;
             }
-            if board.halfmove_clock() >= 100 || self.is_repetition(board) || eval::is_insufficient_material(board) {
+            if self.is_repetition(board) {
                 return self.draw_score(board);
+            }
+            if board.halfmove_clock() >= 100 || eval::is_insufficient_material(board) {
+                return self.draw_or_mated(board, ply);
             }
             if ply >= MAX_PLY - 2 {
                 return if in_check { 0 } else { self.static_eval(board, ply) };
@@ -2170,7 +2223,7 @@ impl Searcher {
         }
         self.ensure_acc(board, ply);
         if eval::is_insufficient_material(board) {
-            return self.draw_score(board);
+            return self.draw_or_mated(board, ply);
         }
 
         let hash = board.hash();
@@ -2429,6 +2482,34 @@ fn sub_search_ex(tt: &Arc<TranspositionTable>, board: &Board, hist: &[u64], sac:
 /// Runs `job(i)` for every i in 0..n on `threads` threads (this one included), each thread
 /// taking the next index when it is free. The results come back in index order. The other
 /// threads see the same GUI stop as this one.
+/// Starts a search thread with the deep-recursion stack. When the system will not give
+/// another thread (a memory limit, a 32-bit address space: each thread reserves 64 MB of stack)
+/// this returns None and the caller goes on with the threads it has. It used to `expect`, and
+/// with panic = "abort" one helper the system refused ended the whole engine mid-game.
+///
+/// AGGRO_TEST_SPAWN_LIMIT=n (a test hook) refuses every thread after the first n, so the tests
+/// can check this path; a real refusal (ulimit -v) also exhausts the heap at random.
+pub fn spawn_search_thread<F: FnOnce() + Send + 'static>(f: F) -> Option<std::thread::JoinHandle<()>> {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    static SPAWNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| std::env::var("AGGRO_TEST_SPAWN_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX));
+    let spawned = if SPAWNED.fetch_add(1, Ordering::Relaxed) >= limit {
+        Err(std::io::Error::other("refused by AGGRO_TEST_SPAWN_LIMIT"))
+    } else {
+        std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(f)
+    };
+    match spawned {
+        Ok(h) => Some(h),
+        Err(e) => {
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                out!("info string could not start another search thread ({}), searching with fewer", e);
+            }
+            None
+        }
+    }
+}
+
 fn run_parallel<T: Send + 'static>(n: usize, threads: usize, job: Arc<dyn Fn(usize) -> T + Send + Sync>) -> Vec<Option<T>> {
     let results: Arc<Mutex<Vec<Option<T>>>> = Arc::new(Mutex::new((0..n).map(|_| None).collect()));
     let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2450,11 +2531,13 @@ fn run_parallel<T: Send + 'static>(n: usize, threads: usize, job: Arc<dyn Fn(usi
     for _ in 1..threads.min(n).max(1) {
         let w = Arc::clone(&work);
         let ps = ps.clone();
-        let builder = std::thread::Builder::new().stack_size(64 * 1024 * 1024);
-        handles.push(builder.spawn(move || {
+        let Some(handle) = spawn_search_thread(move || {
             PARENT_STOP.with(|p| *p.borrow_mut() = ps);
             w();
-        }).expect("failed to spawn look thread"));
+        }) else {
+            break;
+        };
+        handles.push(handle);
     }
     work();
     for h in handles {
@@ -2590,6 +2673,8 @@ pub struct Limits {
     /// The time the GUI asked for ("go movetime"), before the safety margin is taken off. The
     /// long-think features are switched on by this, so "movetime 4000" is a 4-second think.
     pub asked: Option<Duration>,
+    /// "go mate N": stop as soon as a mate in N moves or fewer is found.
+    pub mate: Option<i32>,
 }
 
 fn format_score(score: i32) -> String {
@@ -2623,7 +2708,7 @@ pub fn iterative_deepening(
     time_limit: Option<Duration>,
     stop: Arc<AtomicBool>,
 ) -> (Option<Move>, i32) {
-    let limits = Limits { depth: Some(max_depth as i32), soft: time_limit, hard: time_limit, nodes: None, asked: None };
+    let limits = Limits { depth: Some(max_depth as i32), soft: time_limit, hard: time_limit, nodes: None, asked: None, mate: None };
     search_position(board, history_hashes, limits, stop, false)
 }
 
@@ -2642,13 +2727,13 @@ pub fn search_position(
     stop: Arc<AtomicBool>,
     print_info: bool,
 ) -> (Option<Move>, i32) {
-    let infinite = limits.hard.is_none() && limits.soft.is_none() && limits.depth.is_none() && limits.nodes.is_none();
+    let infinite = limits.hard.is_none() && limits.soft.is_none() && limits.depth.is_none() && limits.nodes.is_none() && limits.mate.is_none();
     let first = INFINITE_LOOK_MS.load(Ordering::Relaxed);
     if !infinite || first <= 0 || !ROOT_FILTER.lock().unwrap().is_empty() {
         return search_position_inner(board, history_hashes, limits, stop, print_info);
     }
     let v = Duration::from_millis(first as u64);
-    let timed = Limits { depth: None, soft: Some(v), hard: Some(v), nodes: None, asked: None };
+    let timed = Limits { depth: None, soft: Some(v), hard: Some(v), nodes: None, asked: None, mate: None };
     let (bm1, sc1) = search_position_inner(board, history_hashes, timed, Arc::clone(&stop), print_info);
     if stop.load(Ordering::Relaxed) || bm1.is_none() {
         return (bm1, sc1);
@@ -2845,8 +2930,7 @@ fn search_position_inner(
         let tt = Arc::clone(&tt);
         let stop = Arc::clone(&stop);
         let nodes = Arc::clone(&nodes);
-        let builder = std::thread::Builder::new().stack_size(64 * 1024 * 1024);
-        handles.push(builder.spawn(move || {
+        let Some(handle) = spawn_search_thread(move || {
             let mut s = Searcher::new(tt, stop, nodes, false);
             s.sac = sac;
             s.hashes = h;
@@ -2858,7 +2942,10 @@ fn search_position_inner(
                 score = aspiration(&mut s, &b, d, score);
                 d += 1;
             }
-        }).expect("failed to spawn helper thread"));
+        }) else {
+            break;
+        };
+        handles.push(handle);
     }
 
     let mut best_move = Some(ROOT_FILTER.lock().unwrap().first().copied().unwrap_or(root_moves[0]));
@@ -2912,6 +2999,12 @@ fn search_position_inner(
             );
         }
 
+        if let Some(n) = limits.mate {
+            // "go mate N": a mate in N moves is a mate in 2N-1 plies
+            if best_score >= MATE_BOUND && MATE - best_score <= 2 * n - 1 {
+                break;
+            }
+        }
         if best_score.abs() >= MATE_BOUND && depth >= 8 && limits.soft.is_some() {
             // a forced mate was found deep enough; no need to keep thinking
             let mate_dist = MATE - best_score.abs();
@@ -3321,8 +3414,7 @@ fn search_position_inner(
                 for ht in 1..num_threads {
                     let (b, h, tt, st) = (board.clone(), s.hashes.clone(), Arc::clone(&look_tt), Arc::clone(&look_stop));
                     let ps = parent_stop();
-                    let builder = std::thread::Builder::new().stack_size(64 * 1024 * 1024);
-                    look_helpers.push(builder.spawn(move || {
+                    let Some(handle) = spawn_search_thread(move || {
                         PARENT_STOP.with(|p| *p.borrow_mut() = ps.clone());
                         let mut u = Searcher::new(tt, st, Arc::new(AtomicU64::new(0)), false);
                         u.parent_stop = ps;
@@ -3337,7 +3429,10 @@ fn search_position_inner(
                             score = aspiration(&mut u, &b, d, score);
                             d += 1;
                         }
-                    }).expect("failed to spawn look helper"));
+                    }) else {
+                        break;
+                    };
+                    look_helpers.push(handle);
                 }
                 let mut sc = 0;
                 let mut last = None;
@@ -3399,6 +3494,8 @@ fn search_position_inner(
             let nosac = GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0;
             let (slack, min_loss) = if nosac { (8, -200) } else { (4, -90) };
             if mate_plies <= 11 + (slack - 4) && see_ge(board, bm, min_loss) {
+                // "go mate N" asked for a mate in N moves: a prettier mate must not be longer
+                let slack = limits.mate.map_or(slack, |n| slack.min(2 * n - 1 - mate_plies).max(0));
                 let budget = limits
                     .hard
                     .map(|h| (h / 10).min(Duration::from_millis(300)))
@@ -3480,6 +3577,7 @@ fn search_position_inner(
             }
         }
     }
+    LAST_SIDE.store(board.side_to_move() as i32, Ordering::Relaxed);
     LAST_SCORE.store(best_score, Ordering::Relaxed);
     LAST_OBJ.store(if best_score.abs() < MATE_BOUND { best_score - s.root_best_sb } else { best_score }, Ordering::Relaxed);
     (best_move, best_score)

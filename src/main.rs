@@ -202,9 +202,10 @@ mod tests {
 
     #[test]
     fn prefers_sacrificial_mate() {
+        let _g = crate::eval::test_lock();
         // Re8# mates at once, but Qd8+! Bxd8 Re8# is prettier
         let b: Board = "6k1/5ppp/5b2/8/8/3Q4/5PPP/4R1K1 w - - 0 1".parse().unwrap();
-        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_millis(500)), hard: Some(std::time::Duration::from_millis(1000)), nodes: None, asked: None };
+        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_millis(500)), hard: Some(std::time::Duration::from_millis(1000)), nodes: None, asked: None, mate: None };
         let (m, score) = search::search_position(&b, &[], limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         assert!(score >= search::MATE_BOUND);
         assert_eq!(format!("{}", cozy_chess::util::display_uci_move(&b, m.unwrap())), "d3d8");
@@ -212,10 +213,11 @@ mod tests {
 
     #[test]
     fn swindle_stays_in_time_and_legal() {
+        let _g = crate::eval::test_lock();
         // White is clearly worse here; with swindles on it may pick a trickier move, but it must
         // still be legal and respect the hard time limit
         let b: Board = "5r1R/ppp2kp1/3p4/4npr1/4P3/2P4Q/PPq3PP/4R1K1 w - - 3 23".parse().unwrap();
-        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_millis(400)), hard: Some(std::time::Duration::from_millis(1200)), nodes: None, asked: None };
+        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_millis(400)), hard: Some(std::time::Duration::from_millis(1200)), nodes: None, asked: None, mate: None };
         let t = std::time::Instant::now();
         let (m, score) = search::search_position(&b, &[], limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         assert!(t.elapsed() < std::time::Duration::from_millis(1500), "took {:?}", t.elapsed());
@@ -225,6 +227,7 @@ mod tests {
 
     #[test]
     fn book_move_is_legal() {
+        let _g = crate::eval::test_lock();
         let book = book::Book::new("ph-gambitbook.bin");
         let b = Board::default();
         let mv = book.get_move(&b).expect("book should have a move for startpos");
@@ -234,12 +237,14 @@ mod tests {
 
     #[test]
     fn eval_startpos_is_balanced() {
+        let _g = crate::eval::test_lock();
         let s = eval_neutral("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
         assert!(s.abs() < 40, "startpos eval {}", s);
     }
 
     #[test]
     fn eval_is_color_symmetric() {
+        let _g = crate::eval::test_lock();
         // Mirrored positions must evaluate identically when no engine side is set.
         let pairs = [
             (
@@ -258,18 +263,21 @@ mod tests {
 
     #[test]
     fn eval_material_sanity() {
+        let _g = crate::eval::test_lock();
         let up_knight = eval_neutral("rnbqkb1r/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
         assert!(up_knight > 200, "being a knight up should be clearly winning: {}", up_knight);
     }
 
     #[test]
     fn insufficient_material_is_draw() {
+        let _g = crate::eval::test_lock();
         assert_eq!(eval_neutral("8/8/4k3/8/8/2B5/4K3/8 w - - 0 1"), 0);
         assert_eq!(eval_neutral("8/8/4k3/8/8/2N5/4K3/8 b - - 0 1"), 0);
     }
 
     #[test]
     fn exposed_king_is_penalised() {
+        let _g = crate::eval::test_lock();
         // Same material; black king stripped of its pawn shield with white pieces aimed at it.
         let safe = eval_neutral("r1bq1rk1/pppp1ppp/2n2n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7");
         let open = eval_neutral("r1bq1rk1/pppp1p2/2n2n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7");
@@ -278,6 +286,7 @@ mod tests {
 
     #[test]
     fn aggression_raises_attack_value() {
+        let _g = crate::eval::test_lock();
         let fen = "r1bq1rk1/pppp1p2/2n2n1Q/2b1p3/2B1P3/2NP1N2/PPP2PPP/R4RK1 w - - 0 9";
         eval::set_engine_color(None);
         let neutral = eval::evaluate(&board(fen));
@@ -289,6 +298,7 @@ mod tests {
 
     #[test]
     fn finds_mate_in_one() {
+        let _g = crate::eval::test_lock();
         let (mv, score) = best("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 4 4", 6, 2000);
         assert_eq!(mv, "f3f7");
         assert!(score > search::MATE_BOUND);
@@ -296,12 +306,14 @@ mod tests {
 
     #[test]
     fn finds_back_rank_mate() {
+        let _g = crate::eval::test_lock();
         let (mv, _) = best("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", 6, 2000);
         assert_eq!(mv, "d1d8");
     }
 
     #[test]
     fn checkmated_side_has_no_move() {
+        let _g = crate::eval::test_lock();
         let (mv, score) = best("rnb1kbnr/pppp1ppp/4p3/8/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3", 4, 500);
         assert!(mv.is_empty());
         assert!(score < -search::MATE_BOUND);
@@ -309,6 +321,7 @@ mod tests {
 
     #[test]
     fn greek_gift_sacrifice() {
+        let _g = crate::eval::test_lock();
         // Classic Bxh7+ setup: Bxh7+ Kxh7 Ng5+ with the queen joining via h5.
         let (mv, score) = best("r1bq1rk1/pppn1ppp/4p3/3pP3/1b1P4/2NB1N2/PPP2PPP/R1BQK2R w KQ - 0 8", 30, 8000);
         assert_eq!(mv, "d3h7", "engine should find the Greek gift, score {}", score);
@@ -316,6 +329,7 @@ mod tests {
 
     #[test]
     fn no_cheap_pawn_sacrifice_in_the_albin() {
+        let _g = crate::eval::test_lock();
         // 1.d4 d5 2.c4 e5 3.dxe5 d4 4.Nf3 Nc6 5.a3 Be6 6.Qb3: 6...d3? only "attacks" e2 and loses
         // about three pawns; a single pawn must not earn the sacrifice bonus (v4.0 played it)
         let (mv, _) = best("r2qkbnr/ppp2ppp/2n1b3/4P3/2Pp4/PQ3N2/1P2PPPP/RNB1KB1R b KQkq - 2 6", 30, 2000);
@@ -324,6 +338,7 @@ mod tests {
 
     #[test]
     fn does_not_hang_knight() {
+        let _g = crate::eval::test_lock();
         // 1. e4 c6 2. Nf3 d5 3. d4 dxe4: the f3 knight is attacked and must move.
         let (mv, _) = best("rnbqkbnr/pp2pppp/2p5/8/3Pp3/5N2/PPP2PPP/RNBQKB1R w KQkq - 0 4", 30, 2000);
         assert!(["f3e5", "f3g5", "f3d2", "f3g1", "f3h4"].contains(&mv.as_str()), "played {}", mv);
@@ -331,6 +346,7 @@ mod tests {
 
     #[test]
     fn see_values() {
+        let _g = crate::eval::test_lock();
         let b = board("4k3/4b3/2n5/8/8/8/8/4R1K1 w - - 0 1");
         let m = cozy_chess::util::parse_uci_move(&b, "e1e7").unwrap();
         assert!(!search::see_ge(&b, m, 0), "Rxe7 loses the exchange");
@@ -347,6 +363,7 @@ mod tests {
 
     #[test]
     fn castling_round_trip() {
+        let _g = crate::eval::test_lock();
         let mut b = Board::default();
         for mv in ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5"] {
             let m = cozy_chess::util::parse_uci_move(&b, mv).unwrap();
@@ -359,6 +376,7 @@ mod tests {
 
     #[test]
     fn repetition_is_handled() {
+        let _g = crate::eval::test_lock();
         let mut b = Board::default();
         let mut hist = vec![b.hash()];
         for mv in ["g1f3", "g8f6", "f3g1", "f6g8"] {
@@ -378,6 +396,7 @@ mod tests {
 
     #[test]
     fn tt_round_trip() {
+        let _g = crate::eval::test_lock();
         use cozy_chess::{Move, Square};
         let tt = search::TranspositionTable::new(1);
         let mv = Some(Move { from: Square::E2, to: Square::E4, promotion: None });
@@ -393,6 +412,7 @@ mod tests {
 
     #[test]
     fn multithreaded_search_returns_move() {
+        let _g = crate::eval::test_lock();
         let r = std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(|| {
@@ -410,6 +430,7 @@ mod tests {
     }
     #[test]
     fn stalemate_box_needs_no_material_lead() {
+        let _g = crate::eval::test_lock();
         // the Rxh1! study after 4.Bxg3: White's king has no move, the b2 pawn is stuck and
         // only the bishop is left, so taking it is stalemate
         let b = board("8/1k6/4p3/5p1p/1p6/1p4B1/pP6/K6n b - - 0 4");
@@ -424,6 +445,7 @@ mod tests {
 
     #[test]
     fn queen_left_hanging_is_a_sacrifice() {
+        let _g = crate::eval::test_lock();
         // Byrne-Fischer 1956 after 17...Be6!!: the queen on b6 can be taken and is not won back
         let b = board("r3r1k1/pp3pbp/1qp1b1p1/2B5/2BP4/Q1n2N2/P4PPP/3R1K1R w - - 4 18");
         assert!(search::hangs_material(&b) >= 400);
@@ -434,6 +456,7 @@ mod tests {
 
     #[test]
     fn goring_gambit_is_the_book_move() {
+        let _g = crate::eval::test_lock();
         let book = book::Book::new("no-such-book.bin");
         let b = board("r1bqkbnr/pppp1ppp/2n5/8/3pP3/5N2/PPP2PPP/RNBQKB1R w KQkq - 0 4");
         for _ in 0..20 {
@@ -443,6 +466,7 @@ mod tests {
 
     #[test]
     fn penrose_fortress_is_a_draw() {
+        let _g = crate::eval::test_lock();
         // Penrose's Puzzle: Black has a queen, two rooks and three bishops, but everything except
         // the dark-squared bishops is walled in and White lives on the light squares
         let b: Board = "8/p7/kpP5/qrp1b3/rpP2b2/pP4b1/P3K3/8 w - - 0 1".parse().unwrap();
@@ -457,8 +481,10 @@ mod tests {
 
     #[test]
     fn king_clamp_rewards_h6_and_a6() {
+        let _g = crate::eval::test_lock();
         use std::sync::atomic::Ordering;
         eval::set_engine_color(Some(cozy_chess::Color::White));
+        let saved = eval::KING_CLAMP.load(Ordering::Relaxed);
         let with = |fen: &str, c: i32| {
             eval::KING_CLAMP.store(c, Ordering::Relaxed);
             let b: Board = fen.parse().unwrap();
@@ -470,12 +496,54 @@ mod tests {
         // a6 against a king on b8
         let a6 = "1k1r3r/p1p2ppp/P1n5/8/8/8/1PP2PPP/3RR1K1 b - - 0 1";
         assert!(with(a6, 45) < with(a6, 0));
-        eval::KING_CLAMP.store(0, Ordering::Relaxed);
+        eval::KING_CLAMP.store(saved, Ordering::Relaxed);
         eval::set_engine_color(None);
+    }
+
+    fn depth_search(fen: &str, depth: i32) -> (String, i32) {
+        let b: Board = fen.parse().unwrap();
+        let limits = search::Limits { depth: Some(depth), ..Default::default() };
+        let (m, score) = search::search_position(&b, &[], limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
+        (format!("{}", cozy_chess::util::display_uci_move(&b, m.unwrap())), score)
+    }
+
+    #[test]
+    fn mate_on_the_hundredth_half_move_is_a_mate() {
+        let _g = crate::eval::test_lock();
+        // Ra8# reaches the 50-move limit with checkmate: the mate stands
+        let (m, score) = depth_search("7k/8/6K1/8/8/8/8/R7 w - - 99 80", 6);
+        assert_eq!(m, "a1a8");
+        assert_eq!(score, search::MATE - 1);
+    }
+
+    #[test]
+    fn mate_with_a_minor_against_a_minor_is_a_mate() {
+        let _g = crate::eval::test_lock();
+        // bishop against knight is "insufficient material", yet Bb7 mates (the knight boxes in its king)
+        let (m, score) = depth_search("knB5/8/1K6/8/8/8/8/8 w - - 0 1", 6);
+        assert_eq!(m, "c8b7");
+        assert_eq!(score, search::MATE - 1);
+    }
+
+    #[test]
+    fn the_other_sides_last_score_is_not_taken_as_ours() {
+        let _g = crate::eval::test_lock();
+        use std::sync::atomic::Ordering;
+        search::GAME_SACS[1].store(0, Ordering::Relaxed);
+        // White, a queen up, searches: its score is far above WIN_SAC_AT
+        let (_, score) = depth_search("6k1/5ppp/8/8/8/8/5PPP/3Q2K1 w - - 0 30", 6);
+        assert!(score >= 400, "{}", score);
+        // the next search is for Black, a queen down: Black must not play as the side that wins
+        let black: Board = "6k1/5ppp/8/8/8/8/5PPP/3Q2K1 b - - 0 30".parse().unwrap();
+        let p = search::sac_params_for(&black);
+        search::LAST_SCORE.store(0, Ordering::Relaxed);
+        search::LAST_OBJ.store(0, Ordering::Relaxed);
+        assert!(!p.win, "{:?}", p);
     }
 
     #[test]
     fn sealed_wall_is_a_draw() {
+        let _g = crate::eval::test_lock();
         // the end of Friedel's study: Black has two rooks and a bishop more, but the rammed pawn
         // chain lets nothing through
         let b: Board = "3k4/1r2p3/r2pPp2/b1pP1Pp1/1pP3Pp/pP2K2P/P7/8 b - - 0 6".parse().unwrap();
@@ -490,6 +558,7 @@ mod tests {
 
     #[test]
     fn plaskett_tal_move_is_found_in_trouble() {
+        let _g = crate::eval::test_lock();
         // Plaskett's Puzzle after 1.Nf6+ Kg7 2.Nh5+ Kg6: only 3.Bc2+!! wins (Tal solved it).
         // White looks lost here, which switches Tal mode on.
         if std::env::var("AGGRO_SLOW_TESTS").is_err() {
@@ -500,7 +569,7 @@ mod tests {
             let mv = cozy_chess::util::parse_uci_move(&b, m).unwrap();
             b.play(mv);
         }
-        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_secs(30)), hard: Some(std::time::Duration::from_secs(30)), nodes: None, asked: None };
+        let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_secs(30)), hard: Some(std::time::Duration::from_secs(30)), nodes: None, asked: None, mate: None };
         let (m, score) = search::search_position(&b, &[], limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         assert_eq!(format!("{}", cozy_chess::util::display_uci_move(&b, m.unwrap())), "d1c2", "score {}", score);
     }
@@ -515,6 +584,7 @@ mod nnue_tests {
     /// through captures, promotions, castling and en passant.
     #[test]
     fn incremental_matches_refresh() {
+        let _g = crate::eval::test_lock();
         let mut seed = 0x2545F4914F6CDD1Du64;
         for _game in 0..200 {
             let mut b = Board::default();
@@ -545,6 +615,7 @@ mod nnue_tests {
     }
     #[test]
     fn buried_bishop_is_recognised() {
+        let _g = crate::eval::test_lock();
         // Salai's study after 4...cxb4: Black's bishop on a5 sits behind b6 and b4
         let b = cozy_chess::Board::from_fen("6k1/8/1pK4p/bP6/1p6/8/P1B2P2/8 w - - 0 5", false).unwrap();
         assert!(crate::eval::buried_bishop(&b));
@@ -560,6 +631,7 @@ mod nnue_tests {
 
     #[test]
     fn buried_bishop_ending_is_judged_by_the_second_net() {
+        let _g = crate::eval::test_lock();
         // one f-pawn wins (the spare tempo f2-f3), the doubled f-pawns do not: the second net
         // has to tell them apart, the main net cannot
         let one = cozy_chess::Board::from_fen("6k1/8/1pK4p/bP6/1p6/8/P1B2P2/8 w - - 0 5", false).unwrap();
@@ -569,8 +641,9 @@ mod nnue_tests {
 
     #[test]
     fn sacrifice_count_takes_the_exchange_and_the_sham_sacrifice_but_not_a_trade() {
+        let _g = crate::eval::test_lock();
         use cozy_chess::{Color::*, Square};
-        let count = |mat: &[i32], caps: &[Option<Square>]| crate::uci::count_sacrifices(mat, &[White, Black, White, Black], caps)[0];
+        let count = |mat: &[i32], caps: &[Option<Square>]| crate::uci::count_sacrifices(mat, &[White, Black, White, Black], caps, &[0; 4])[0];
         // rook takes knight, pawn takes rook: the exchange is a sacrifice
         assert_eq!(count(&[0, 320, -180, -180, -180], &[Some(Square::E5), Some(Square::E5), None, None]), 1);
         // a quiet move, the opponent takes a knight, we take back on the same square: a trade
@@ -579,5 +652,22 @@ mod nnue_tests {
         assert_eq!(count(&[0, 100, -220, 280, 280], &[Some(Square::F7), Some(Square::F7), Some(Square::A8), None]), 1);
         // a single pawn is not counted
         assert_eq!(count(&[0, 0, -100, -100, -100], &[None, Some(Square::E4), None, None]), 0);
+    }
+
+    #[test]
+    fn the_opponent_promoting_is_not_our_sacrifice() {
+        let _g = crate::eval::test_lock();
+        use cozy_chess::Color::*;
+        // position fen 8/8/8/8/8/k7/p7/7K w - - 0 1 moves h1g2 a2a1q: White did not give a queen away
+        let sacs = crate::uci::count_sacrifices(&[-100, -100, -900], &[White, Black], &[None, None], &[0, 800]);
+        assert_eq!(sacs, [0, 0]);
+        // ...but a rook lost to a pawn that takes it and promotes is lost, even when the new queen is taken back
+        let sacs = crate::uci::count_sacrifices(
+            &[0, 0, -1300, -400, -400],
+            &[White, Black, White, Black],
+            &[None, Some(cozy_chess::Square::A1), Some(cozy_chess::Square::A1), None],
+            &[0, 800, 0, 0],
+        );
+        assert_eq!(sacs, [1, 0]);
     }
 }

@@ -485,6 +485,23 @@ fn seed() -> u64 {
 
 impl Book {
     pub fn new(path: &str) -> Self {
+        // polyglot-book-rs sizes its table from the file's length before reading it. A
+        // directory (or a device) opens on Linux and "seeks" to an end near 2^63, and the
+        // allocation that follows aborts the whole engine: only a regular file of a sane size
+        // is handed over.
+        const MAX_BOOK_BYTES: u64 = 1 << 30;
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() && m.len() <= MAX_BOOK_BYTES => {}
+            Ok(m) => {
+                if m.is_file() {
+                    out!("info string Opening book {} is larger than {} bytes, not loaded", path, MAX_BOOK_BYTES);
+                } else {
+                    out!("info string Opening book {} is not a file, not loaded", path);
+                }
+                return Self { book: None };
+            }
+            Err(_) => return Self { book: None },
+        }
         if Path::new(path).exists() {
             match PolyglotBook::load(path) {
                 Ok(book) => {
@@ -683,7 +700,7 @@ mod queen_trades {
                     eval::AGGRESSION.store(a, Ordering::Relaxed);
                     search::SACRIFICE_BONUS.store(sb, Ordering::Relaxed);
                     search::CONTEMPT.store(c, Ordering::Relaxed);
-                    let limits = search::Limits { depth: Some(12), soft: Some(std::time::Duration::from_millis(250)), hard: Some(std::time::Duration::from_millis(400)), nodes: None, asked: None };
+                    let limits = search::Limits { depth: Some(12), soft: Some(std::time::Duration::from_millis(250)), hard: Some(std::time::Duration::from_millis(400)), nodes: None, asked: None, mate: None };
                     let (m, _) = search::search_position(&board, &hist, limits, Arc::new(AtomicBool::new(false)), false);
                     let Some(m) = m else { break };
                     tail.push(format!("{}", cozy_chess::util::display_san_move(&board, m)));
