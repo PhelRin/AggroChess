@@ -91,13 +91,15 @@ pub fn uci_loop() {
             "uci" => {
                 out!("id name AggroChess 4.7.0");
                 out!("id author Rinarto Gibson");
-                // Only a few knobs are exposed on purpose. Everything else (hash size,
-                // contempt, time safety margin) is fixed at tuned defaults.
+                // Only a few knobs are exposed on purpose. Everything else (contempt, time
+                // safety margin) is fixed at tuned defaults. Hash keeps its default of 128 MB;
+                // it is there for long analysis and many threads, which fill 128 MB in seconds.
                 out!(
                     "option name Threads type spin default {} min 1 max 128",
                     search::NUM_THREADS.load(Ordering::Relaxed)
                 );
                 out!("option name BookPath type string default ph-gambitbook.bin");
+                out!("option name Hash type spin default {} min 1 max 65536", search::TT_SIZE_MB.load(Ordering::Relaxed));
                 // tells the GUI the engine can think on the opponent's time ("go ponder")
                 out!("option name Ponder type check default false");
                 out!("uciok");
@@ -125,7 +127,7 @@ pub fn uci_loop() {
                     // mode, the tuning knobs) is fixed; the knobs answer only in a
                     // development run (AGGRO_DEV set), for testing.
                     let dev = std::env::var_os("AGGRO_DEV").is_some();
-                    let name = if dev || name == "threads" || name == "bookpath" { name } else { String::new() };
+                    let name = if dev || name == "threads" || name == "bookpath" || name == "hash" { name } else { String::new() };
                     match name.as_str() {
                         "threads" => {
                             if let Ok(t) = value.parse::<usize>() {
@@ -135,6 +137,12 @@ pub fn uci_loop() {
                         "bookpath" => {
                             book_path = value.clone();
                             book = None;
+                        }
+                        "hash" => {
+                            // the table is made at the next isready (or search) in the new size
+                            if let Ok(mb) = value.trim().parse::<usize>() {
+                                search::TT_SIZE_MB.store(mb.clamp(1, 65536), Ordering::Relaxed);
+                            }
                         }
                         "swindle" => {
                             search::SWINDLE.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);

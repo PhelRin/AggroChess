@@ -253,3 +253,37 @@ fn go_ponder_waits_for_ponderhit_or_stop() {
     let lines = e.wait_for("readyok", Duration::from_secs(5)).unwrap();
     assert!(!lines.iter().any(|l| l.starts_with("bestmove")), "{:?}", lines);
 }
+
+/// The last hashfull a search reported.
+fn hashfull(lines: &[String]) -> u32 {
+    lines
+        .iter()
+        .filter_map(|l| {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            t.iter().position(|&w| w == "hashfull").and_then(|i| t.get(i + 1)).and_then(|v| v.parse().ok())
+        })
+        .last()
+        .unwrap()
+}
+
+#[test]
+fn hash_option_sets_the_table_size() {
+    let mut e = Engine::start();
+    e.send("uci");
+    let lines = e.wait_for("uciok", Duration::from_secs(5)).unwrap();
+    assert!(lines.iter().any(|l| l == "option name Hash type spin default 128 min 1 max 65536"), "{:?}", lines);
+    e.send("setoption name Threads value 1");
+    let search = |e: &mut Engine| {
+        e.send("isready");
+        e.wait_for("readyok", Duration::from_secs(10)).unwrap();
+        e.send("ucinewgame");
+        e.send(&format!("position fen {}", MIDDLEGAME));
+        e.send("go depth 12");
+        hashfull(&e.wait_for("bestmove", Duration::from_secs(30)).unwrap())
+    };
+    // 128 MB hardly fills in a depth-12 search; 1 MB is full
+    let default = search(&mut e);
+    e.send("setoption name Hash value 1");
+    let small = search(&mut e);
+    assert!(default < 200 && small > 800, "hashfull with 128 MB {}, with 1 MB {}", default, small);
+}
