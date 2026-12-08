@@ -668,6 +668,34 @@ pub static LAST_OBJ: AtomicI32 = AtomicI32::new(0);
 /// The side to move in that search (0 White, 1 Black). Read the two scores with `last_scores`.
 pub static LAST_SIDE: AtomicI32 = AtomicI32::new(0);
 
+/// What a search leaves for the next one: (LAST_SCORE, LAST_OBJ, LAST_SIDE).
+pub fn last_state() -> (i32, i32, i32) {
+    (LAST_SCORE.load(Ordering::Relaxed), LAST_OBJ.load(Ordering::Relaxed), LAST_SIDE.load(Ordering::Relaxed))
+}
+
+pub fn set_last_state((score, obj, side): (i32, i32, i32)) {
+    LAST_SCORE.store(score, Ordering::Relaxed);
+    LAST_OBJ.store(obj, Ordering::Relaxed);
+    LAST_SIDE.store(side, Ordering::Relaxed);
+}
+
+/// The reply to expect after `best` (for "bestmove ... ponder ..."): the second move of the
+/// last principal variation when it starts with `best`, else the hash table's move.
+pub fn ponder_move(board: &Board, best: Move) -> Option<Move> {
+    let mut child = board.clone();
+    if !board.is_legal(best) {
+        return None;
+    }
+    child.play_unchecked(best);
+    let pv = LAST_PV.lock().unwrap().clone();
+    let from_pv = if pv.len() >= 2 && pv[0] == best { Some(pv[1]) } else { None };
+    let candidate = from_pv.or_else(|| {
+        let tt = GLOBAL_TT.read().ok()?.as_ref().map(Arc::clone)?;
+        tt.probe(child.hash()).and_then(|e| e.mv)
+    })?;
+    child.is_legal(candidate).then_some(candidate)
+}
+
 /// LAST_SCORE and LAST_OBJ from `stm`'s point of view. They were read as the engine's own
 /// scores even when the previous search was for the other side (analysis stepping through a
 /// game, or one engine playing both sides): a side a queen down then took itself for winning.

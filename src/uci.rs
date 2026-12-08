@@ -59,18 +59,28 @@ pub fn uci_loop() {
     let mut search_thread: Option<std::thread::JoinHandle<()>> = None;
     // the running search ends only on "stop" ("go infinite", or "go" with no limit)
     let mut search_open_ended = false;
+    // "go ponder": the go command to run (without "ponder") on "ponderhit", and the flag that
+    // tells the pondering search to end without a bestmove
+    let mut ponder: Option<(String, Arc<AtomicBool>)> = None;
+    // a command to run before reading the next line (the go that "ponderhit" turns into)
+    let mut queued: Option<String> = None;
 
     init_log();
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut raw = Vec::new();
     loop {
-        raw.clear();
-        match input.read_until(b'\n', &mut raw) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let line = input_line(&raw);
+        let line = match queued.take() {
+            Some(l) => l,
+            None => {
+                raw.clear();
+                match input.read_until(b'\n', &mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                input_line(&raw)
+            }
+        };
         log_line(">>", line.trim_end());
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.is_empty() {
@@ -88,6 +98,8 @@ pub fn uci_loop() {
                     search::NUM_THREADS.load(Ordering::Relaxed)
                 );
                 out!("option name BookPath type string default ph-gambitbook.bin");
+                // tells the GUI the engine can think on the opponent's time ("go ponder")
+                out!("option name Ponder type check default false");
                 out!("uciok");
             }
             "isready" => {
@@ -441,6 +453,7 @@ pub fn uci_loop() {
             }
             "ucinewgame" => {
                 stop_and_join(&stop_flag, &mut search_thread);
+                ponder = None;
                 search::LAST_SCORE.store(0, Ordering::Relaxed);
                     search::LAST_OBJ.store(0, Ordering::Relaxed);
                 prev_plies = 0;
@@ -450,6 +463,7 @@ pub fn uci_loop() {
             }
             "position" => {
                 stop_and_join(&stop_flag, &mut search_thread);
+                ponder = None;
                 // A position the engine cannot read is rejected as a whole: the previous
                 // position (and its history) stays, and the moves after it are NOT played on
                 // that old board (which used to search a position the GUI never asked for).
@@ -516,6 +530,7 @@ pub fn uci_loop() {
                 let mut movestogo: Option<u64> = None;
                 let mut movetime = None;
                 let mut infinite = false;
+                let mut pondering = false;
                 // a clock or increment was sent: the GUI waits for a move in its own time
                 let mut clocked = false;
                 let mut searchmoves: Vec<cozy_chess::Move> = Vec::new();
@@ -529,6 +544,7 @@ pub fn uci_loop() {
                     let num = || next.parse::<i64>().map(|v| v.max(0) as u64).unwrap_or(0);
                     match tokens[i] {
                         "infinite" => infinite = true,
+                        "ponder" => pondering = true,
                         "depth" => {
                             limits.depth = Some(num().clamp(1, 1000) as i32);
                             i += 1;
@@ -590,7 +606,7 @@ pub fn uci_loop() {
                 *search::ROOT_FILTER.lock().unwrap() = searchmoves.clone();
 
                 // Opening book (only for normal timed games / plain "go")
-                if own_book && limits.depth.is_none() && limits.nodes.is_none() && limits.mate.is_none() && !infinite && searchmoves.is_empty() {
+                if own_book && !pondering && limits.depth.is_none() && limits.nodes.is_none() && limits.mate.is_none() && !infinite && searchmoves.is_empty() {
                     if book.is_none() {
                         book = Some(Book::new(&book_path));
                     }
@@ -627,7 +643,23 @@ pub fn uci_loop() {
                     }
                 }
 
-                search_open_ended = infinite
+                // Pondering: think on the opponent's time without a limit. "ponderhit" (the
+                // opponent played the expected move) runs this go again without "ponder", as a
+                // timed search on the warm hash table and with the clock the GUI now runs;
+                // "stop" (another move) answers with the ponder search's move, as UCI asks.
+                // It used to ignore "ponder": a timed search printed its bestmove on the
+                // opponent's time, and "ponderhit" did nothing.
+                let ponder_hit = Arc::new(AtomicBool::new(false));
+                let limits = if pondering {
+                    let go: Vec<&str> = tokens.iter().copied().filter(|&t| t != "ponder").collect();
+                    ponder = Some((go.join(" "), Arc::clone(&ponder_hit)));
+                    Limits::default()
+                } else {
+                    ponder = None;
+                    limits
+                };
+                let wait_for_stop = infinite || pondering;
+                search_open_ended = wait_for_stop
                     || (limits.depth.is_none() && limits.nodes.is_none() && limits.mate.is_none() && limits.hard.is_none());
                 let search_board = board.clone();
                 let stop_clone = Arc::clone(&stop_flag);
@@ -636,16 +668,36 @@ pub fn uci_loop() {
                 let spawned = std::thread::Builder::new()
                         .stack_size(SEARCH_STACK)
                         .spawn(move || {
+                            // a ponder search is not a move of this game: what it leaves for the
+                            // next search (the last score) is put back when it ends
+                            let saved = search::last_state();
                             let (best, _) = search::search_position(&search_board, &hist, limits, Arc::clone(&stop_clone), true);
                             // "go infinite" answers only after "stop", even when the search ends
                             // early (a forced mate): GUIs take an early bestmove as the end of analysis
-                            if infinite {
+                            if wait_for_stop {
                                 while !stop_clone.load(Ordering::Relaxed) {
                                     std::thread::sleep(Duration::from_millis(5));
                                 }
                             }
+                            if pondering {
+                                search::set_last_state(saved);
+                                if ponder_hit.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                            }
                             match best {
-                                Some(mv) => out!("bestmove {}", cozy_chess::util::display_uci_move(&search_board, mv)),
+                                Some(mv) => match search::ponder_move(&search_board, mv) {
+                                    Some(p) => {
+                                        let mut after = search_board.clone();
+                                        after.play_unchecked(mv);
+                                        out!(
+                                            "bestmove {} ponder {}",
+                                            cozy_chess::util::display_uci_move(&search_board, mv),
+                                            cozy_chess::util::display_uci_move(&after, p)
+                                        )
+                                    }
+                                    None => out!("bestmove {}", cozy_chess::util::display_uci_move(&search_board, mv)),
+                                },
                                 None => out!("bestmove 0000"),
                             }
                             let _ = io::stdout().flush();
@@ -668,6 +720,15 @@ pub fn uci_loop() {
             }
             "stop" => {
                 stop_and_join(&stop_flag, &mut search_thread);
+                ponder = None;
+            }
+            "ponderhit" => {
+                if let Some((go, hit)) = ponder.take() {
+                    // the ponder search ends without a bestmove; the timed one takes over
+                    hit.store(true, Ordering::Relaxed);
+                    stop_and_join(&stop_flag, &mut search_thread);
+                    queued = Some(go);
+                }
             }
             "quit" => {
                 stop_and_join(&stop_flag, &mut search_thread);

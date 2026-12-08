@@ -75,6 +75,11 @@ impl Engine {
     }
 }
 
+/// The move of the last "bestmove" line (without its ponder move).
+fn bestmove(lines: &[String]) -> String {
+    lines.last().unwrap().split_whitespace().nth(1).unwrap_or("").to_string()
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -131,12 +136,12 @@ fn go_mate_stops_at_the_mate_and_keeps_to_its_length() {
     e.send("go mate 1");
     let lines = e.wait_for("bestmove", Duration::from_secs(10)).expect("no bestmove after go mate 1");
     // the prettier mate is a move longer than the mate in one that was asked for
-    assert_eq!(lines.last().unwrap(), "bestmove e1e8");
+    assert_eq!(bestmove(&lines), "e1e8");
     assert!(lines.iter().any(|l| l.contains("score mate 1 ")), "{:?}", lines);
     e.send("go mate 2");
     let lines = e.wait_for("bestmove", Duration::from_secs(10)).expect("no bestmove after go mate 2");
-    let bm = lines.last().unwrap();
-    assert!(bm == "bestmove e1e8" || bm == "bestmove d3d8", "{}", bm);
+    let bm = bestmove(&lines);
+    assert!(bm == "e1e8" || bm == "d3d8", "{}", bm);
 }
 
 #[test]
@@ -218,4 +223,33 @@ fn threads_the_system_refuses_do_not_abort_the_engine() {
     assert!(all.iter().any(|l| l.contains("could not start another search thread")));
     e.send("isready");
     assert!(e.wait_for("readyok", Duration::from_secs(5)).is_some());
+}
+
+#[test]
+fn go_ponder_waits_for_ponderhit_or_stop() {
+    let mut e = Engine::start();
+    e.send("uci");
+    let lines = e.wait_for("uciok", Duration::from_secs(5)).unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("option name Ponder type check")), "{:?}", lines);
+    e.send("isready");
+    e.wait_for("readyok", Duration::from_secs(10)).unwrap();
+    // the ponder search must not answer on the opponent's time (it used to after ~0.2 s)
+    e.send(&format!("position fen {} moves a2a3", MIDDLEGAME));
+    e.send("go ponder wtime 3000 btime 3000");
+    assert!(e.wait_for("bestmove", Duration::from_millis(1500)).is_none(), "bestmove while pondering");
+    // ponderhit: now it is a timed search on our clock
+    e.send("ponderhit");
+    let lines = e.wait_for("bestmove", Duration::from_secs(5)).expect("no bestmove after ponderhit");
+    assert!(lines.last().unwrap().contains(" ponder "), "{:?}", lines.last());
+    // ponder miss: "stop" answers at once (the GUI ignores that move)
+    e.send(&format!("position fen {} moves a2a3", MIDDLEGAME));
+    e.send("go ponder wtime 3000 btime 3000");
+    assert!(e.wait_for("bestmove", Duration::from_millis(500)).is_none(), "bestmove while pondering");
+    e.send("stop");
+    assert!(e.wait_for("bestmove", Duration::from_secs(2)).is_some(), "no bestmove after stop");
+    // ...and a later ponderhit with no ponder search running does nothing
+    e.send("ponderhit");
+    e.send("isready");
+    let lines = e.wait_for("readyok", Duration::from_secs(5)).unwrap();
+    assert!(!lines.iter().any(|l| l.starts_with("bestmove")), "{:?}", lines);
 }
