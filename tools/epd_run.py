@@ -2,7 +2,9 @@
 """Run EPD test positions (tests/*.epd) through a UCI engine and count the solved ones.
 
 A position is solved when the engine's move is one of the `bm` moves (SAN, as in the EPD) or the
-UCI move in field c3 (the suites put the solution there too). Each position gets a fresh
+UCI move in field c3 (the suites put the solution there too). A position with neither (Penrose's
+fortress: its test, in field c2, is that the score is not lost) is shown as "----" with the score
+and not counted. Each position gets a fresh
 `ucinewgame` (so one position's score does not carry into the next) and `go movetime`.
 usage: tools/epd_run.py <engine> <movetime ms> <file.epd>... [--threads N]
 """
@@ -50,6 +52,9 @@ for f in files:
             if l.startswith("info depth") and m: score = m.group(1)
             if l.startswith("bestmove"): break
         bm = l.split()[1]
+        if not good:
+            print(f"---- {ops.get('id', '?'):6} {bm:6} {'(' + ops.get('c2', 'no bm') + ')'} {score:10} {ops.get('c0', '')}", flush=True)
+            continue
         ok = bm in good
         solved += ok; total += 1
         print(f"{'OK  ' if ok else 'MISS'} {ops.get('id', '?'):6} {bm:6} want {'/'.join(sorted(good)):14} {score:10} {ops.get('c0', '')}", flush=True)
