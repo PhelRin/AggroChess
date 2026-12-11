@@ -895,7 +895,7 @@ pub static STALEMATE_BOX: AtomicBool = AtomicBool::new(true);
 pub static RESCUE: AtomicBool = AtomicBool::new(true);
 pub static RESCUE_BELOW: AtomicI32 = AtomicI32::new(100);
 pub static RESCUE_PCT: AtomicI32 = AtomicI32::new(85);
-pub static RESCUE_MAX: AtomicI32 = AtomicI32::new(5);
+pub static RESCUE_MAX: AtomicI32 = AtomicI32::new(4);
 /// Rescue look, first a short look at every giveaway (this share of the look's time, %), and
 /// the ones more than RESCUE_DROP below the main move are dropped.
 pub static RESCUE_QUICK_PCT: AtomicI32 = AtomicI32::new(0);
@@ -1172,6 +1172,9 @@ pub struct Searcher {
     root_sac: bool,
     /// sacrifice bonus included in the root's best score (so the objective score is known)
     root_best_sb: i32,
+    /// The best root move of the iteration in progress and its score, once one has raised
+    /// alpha: an iteration cut off by the clock still knows the move that beat the old one.
+    root_partial: Option<(Move, i32)>,
     /// root moves to search (empty = all), for Tal's look
     root_only: Vec<Move>,
     /// null-move verification: no null move for `nmp_color` before this ply
@@ -1231,6 +1234,7 @@ impl Searcher {
             mate_base: 0,
             root_sac: false,
             root_best_sb: 0,
+            root_partial: None,
         }
     }
 
@@ -2147,6 +2151,7 @@ impl Searcher {
                     best_move = Some(m);
                     if root {
                         self.root_best_sb = sb_added;
+                        self.root_partial = Some((m, score));
                     }
                     if pv_node {
                         self.update_pv(ply, m);
@@ -2963,9 +2968,24 @@ fn search_position_inner(
             MATE_NET.load(Ordering::Relaxed) && deep() && depth > 8 && best_score < TAL_MODE_BELOW.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        s.root_partial = None;
         let score = aspiration(&mut s, board, depth, best_score);
         if stop.load(Ordering::Relaxed) && depth > 1 {
-            // partial iteration: keep the move from the last completed one
+            // partial iteration: keep the move from the last completed one, unless another
+            // move already beat its score in this one (Salai's 1.f4!! turns up at depth 29,
+            // close to the end of the main search's time: a cut-off iteration lost it)
+            if let Some((m, sc)) = s.root_partial {
+                if Some(m) != best_move && sc > best_score && board.is_legal(m) {
+                    best_move = Some(m);
+                    best_score = sc;
+                    let pv = s.root_pv();
+                    let pv = if pv.first() == Some(&m) { pv } else { vec![m] };
+                    *LAST_PV.lock().unwrap() = pv.clone();
+                    if print_info {
+                        out!("info depth {} score {} pv {}", depth, format_score(sc), pv_string(board, &pv));
+                    }
+                }
+            }
             break;
         }
         let pv = s.root_pv();
@@ -3138,7 +3158,12 @@ fn search_position_inner(
                 let r = if num_threads > 1 {
                     par[i].take()
                 } else {
-                    let each = hard.saturating_sub(start.elapsed()) / (n - i as u32);
+                    // the main move's look only sets the bar (and the main search has already
+                    // searched it): it gets half a share, the giveaways one each. A fortress
+                    // like 1.Nc6!! bxc6 2.Nxg5 Rxg5+ 3.Kh8 shows only a ply or two deeper than
+                    // an equal share reached at 30 s on one thread.
+                    let left = hard.saturating_sub(start.elapsed());
+                    let each = if i == 0 { left / (2 * n - 1) } else { left / (n - i as u32) };
                     rescue_one(&mut s, &stop, board, c, each, start)
                 };
                 if let Some((sc, d, pv)) = r {
@@ -3277,7 +3302,11 @@ fn search_position_inner(
                     }
                     tries_done = true;
                     let left = budget.saturating_sub(look_start.elapsed());
-                    let scan = left / 10 / root_moves.len().max(1) as u32;
+                    // each scan search needs depth 8 to count: at a tenth of what is left it can
+                    // fall short (Amann's 1.Qd8! was found in some runs and not in others), so
+                    // up to a quarter of it goes to the scan, 60 ms a move at most
+                    let n_root = root_moves.len().max(1) as u32;
+                    let scan = (left / 10 / n_root).max((left / 4 / n_root).min(Duration::from_millis(60)));
                     if cands.len() >= 3 || scan < Duration::from_millis(12) || best_score.abs() >= MATE_BOUND {
                         break;
                     }
