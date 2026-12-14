@@ -890,6 +890,8 @@ pub static DBG_ROOT: AtomicBool = AtomicBool::new(false);
 pub static NULL_VERIFY_DEPTH: AtomicI32 = AtomicI32::new(8);
 /// Recognise stalemate fortresses (boxed-in king, frozen pawns, one piece left).
 pub static STALEMATE_BOX: AtomicBool = AtomicBool::new(true);
+/// Let the evaluation fade towards a draw as the fifty-move count grows (deep searches).
+pub static RULE50_FADE: AtomicBool = AtomicBool::new(true);
 /// Rescue look: in a lost endgame (quick score at or below -RESCUE_BELOW), RESCUE_PCT of the
 /// time goes to searching up to RESCUE_MAX material-returning moves on their own.
 pub static RESCUE: AtomicBool = AtomicBool::new(true);
@@ -1318,6 +1320,14 @@ impl Searcher {
             let mix = EG_BLEND.load(Ordering::Relaxed);
             if mix > 0 && minor_ending(board) {
                 v = (v * (100 - mix) + eval::evaluate(board) * mix) / 100;
+            }
+            // No progress for many moves means a fortress or a shuffle: the evaluation fades
+            // towards a draw as the fifty-move count grows (deep searches only)
+            if RULE50_FADE.load(Ordering::Relaxed) && deep() {
+                let hm = board.halfmove_clock() as i32;
+                if hm > 8 {
+                    v = v * (200 - hm.min(100)) / 192;
+                }
             }
             // a static evaluation must never look like a mate score
             v.clamp(-(MATE_BOUND - 2000), MATE_BOUND - 2000)
