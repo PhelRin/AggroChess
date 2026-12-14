@@ -2890,6 +2890,7 @@ fn search_position_inner(
     // A lost endgame with a checking sacrifice that only loses the piece: such a candidate
     // must not keep the rescue look out. Each one gets a short look first, and the ones far
     // below the quick score are dropped (with none left, the time goes to the rescue look).
+    let mut endgame_both = false;
     if let (Some(q), Some(h)) = (quick_score, full_hard) {
         if !tal_cands.is_empty()
             && RESCUE.load(Ordering::Relaxed)
@@ -2915,6 +2916,10 @@ fn search_position_inner(
                 limits.hard = full_hard;
                 limits.soft = full_soft;
                 s.hard_limit = full_hard;
+            } else {
+                // a sacrifice that survived its short look does not keep the rescue look out
+                // either: both run, the rescue look in the main search's share of the time
+                endgame_both = true;
             }
         }
     }
@@ -2924,7 +2929,7 @@ fn search_position_inner(
         // (whether the position is lost is asked after every iteration of the main search:
         // the quick score alone can be too rosy, and then the look would never start)
         Some(q) if RESCUE.load(Ordering::Relaxed)
-            && tal_cands.is_empty()
+            && (tal_cands.is_empty() || endgame_both)
             && q < MATE_BOUND
             && q > -MATE_BOUND
             && board.pieces(Piece::Queen).is_empty()
@@ -3109,7 +3114,9 @@ fn search_position_inner(
         && best_score <= -RESCUE_BELOW.load(Ordering::Relaxed)
         && rescue_cut.is_some()
     {
-        let hard = full_hard.unwrap();
+        // with a sacrifice still to look at, the rescue look stays inside the main search's
+        // share: the rest is Tal's look's
+        let hard = if tal_cands.is_empty() { full_hard.unwrap() } else { main_hard.or(full_hard).unwrap() };
         let min_depth = (done_depth - 4).min(16);
         let cands: Vec<Move> = rescue_cands.iter().copied().filter(|&m| Some(m) != best_move).collect();
         // 1. a short look at each giveaway: the ones far below the main move are dropped
