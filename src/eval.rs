@@ -1359,8 +1359,9 @@ pub fn dead_bishop_adj(board: &Board, cp: i32) -> i32 {
 /// pawns that can never move, and one piece left. Taking that piece stalemates it, so whatever
 /// the other side has extra (material, or just passed pawns) is worth little: when the boxed
 /// side stands worse, its evaluation is scaled down (n/64). The attacker has to free the king
-/// (and the search sees whether that wins). Only when the attacker has at most a rook or minor
-/// piece, so mating attacks are not confused with this. Returns the boxed side and the scale.
+/// (and the search sees whether that wins). Only when the attacker has no queen and at most a
+/// lone rook (minor pieces in any number), so mating attacks are not confused with this.
+/// Returns the boxed side and the scale.
 pub fn stalemate_box_scale(board: &Board) -> Option<(Color, i32)> {
     for weak in [Color::White, Color::Black] {
         if stalemate_boxed(board, weak) {
@@ -1376,7 +1377,16 @@ pub fn stalemate_boxed(board: &Board, weak: Color) -> bool {
     if pieces.len() != 1 {
         return false;
     }
-    if non_pawn_material(board, strong) > 600 {
+    // The strong side wins a box only by mating the walled-in king (or by handing it a move).
+    // Queens, and a rook with company, do that too easily to call the box a fortress; minor
+    // pieces alone rarely can (the search sees a knight's mate when it is there), and two of
+    // them are no more dangerous than one: an underpromotion to a bishop must not turn a
+    // fortress into "a piece up and winning".
+    let strong_c = board.colors(strong);
+    if !(board.pieces(Piece::Queen) & strong_c).is_empty() {
+        return false;
+    }
+    if !(board.pieces(Piece::Rook) & strong_c).is_empty() && non_pawn_material(board, strong) > 600 {
         return false;
     }
     let occ = board.occupied().0;

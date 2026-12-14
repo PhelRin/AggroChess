@@ -1304,9 +1304,12 @@ impl Searcher {
             }
             if STALEMATE_BOX.load(Ordering::Relaxed) && deep() {
                 if let Some((weak, f)) = eval::stalemate_box_scale(board) {
-                    // only what the boxed side is behind is scaled down (the whole verdict:
-                    // the boxed king's "danger" is exactly what keeps it safe)
-                    let v = nn + eval::personality(board);
+                    // only what the boxed side is behind is scaled down. The personality layer
+                    // is left out: it counts the boxed king's "danger" (no flight squares,
+                    // enemy men close by), and that is exactly what keeps it safe. With it in,
+                    // the walled-in king looked lost whenever the enemy king came near, and
+                    // searches swung between a draw and a loss from one depth to the next.
+                    let v = nn;
                     if (weak == board.side_to_move()) == (v < 0) {
                         return (v * f / 64).clamp(-(MATE_BOUND - 2000), MATE_BOUND - 2000);
                     }
@@ -1779,7 +1782,13 @@ impl Searcher {
         let lmp_limit = (3 + depth * depth) / if improving { 1 } else { 2 };
         // Sacrifice appetite: full at the root, 60% on the engine's next move, so it also
         // steers towards positions where a sacrifice will be available.
-        let sac_bonus = if root {
+        // A boxed side offers nothing: its one piece cannot be taken (taking it is stalemate),
+        // so a move that "hangs" it next to the enemy king is no sacrifice. Rewarding those
+        // moves made a lost-looking shuffle look like an attack, and those values were kept in
+        // the hash table and came back elsewhere in the tree.
+        let sac_bonus = if boxed {
+            0
+        } else if root {
             self.sac.bonus
         } else if ply == 2 && stm == self.root_color {
             if self.root_sac { self.sac.bonus.max(self.sac.chain) } else { self.sac.bonus }
