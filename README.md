@@ -2,9 +2,10 @@
 
 **AggroChess** is an aggressive, sacrificial chess engine written in Rust, in the spirit of Mikhail Tal. It is built to be *fun to play against*: it castles into attacks, throws pawns at your king, keeps pieces on the board, avoids draws, and will happily give up material to rip your king open. The goal is not to beat Stockfish. The goal is to play the kind of chess people enjoy losing to (and occasionally beating).
 
-Current version: **4.7.0**. What changed in each version is on the [Releases](https://github.com/PhelRin/AggroChess/releases) page.
+Current version: **4.7.0**. Development build: **5.0 Dev 1** (pre-release). What changed in each version is on the [Releases](https://github.com/PhelRin/AggroChess/releases) page.
 
 * **Play it in your browser:** https://playaggro.netlify.app/ (game review, clocks, premoves, play from any position, share links and highlight clips).
+* **Play it on Android:** the APK in the [5.0 Dev 1 pre-release](https://github.com/PhelRin/AggroChess/releases/tag/v5.0.0-dev.1) is an app: install it and play AggroChess offline. Chess apps such as DroidFish can also use it as their engine.
 * **Watch it solve puzzles:** https://playaggro.netlify.app/puzzles.html
 * **Use it in a chess GUI:** download `aggro_chess.exe` (Windows) or `aggro_chess-linux-x86_64` (Linux) from the latest release. It is a standard UCI engine, so it works in Coliseum, Arena, Cute Chess, BanksiaGUI, lichess-bot and others. The release also has a WebAssembly build for web projects.
 
