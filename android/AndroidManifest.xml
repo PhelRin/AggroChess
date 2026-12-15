@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="uk.co.shifthq.aggrochess">
+
+    <!-- No internet permission: the game, the board and the engine all run on the phone. -->
+
+    <application
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Open Exchange engine: chess apps such as DroidFish find AggroChess through this. -->
+            <intent-filter>
+                <action android:name="intent.chess.provider.ENGINE" />
+            </intent-filter>
+            <meta-data
+                android:name="chess.provider.engine.authority"
+                android:value="uk.co.shifthq.aggrochess.EngineProvider" />
+        </activity>
+
+        <provider
+            android:name=".EngineProvider"
+            android:exported="true"
+            android:authorities="uk.co.shifthq.aggrochess.EngineProvider" />
+
+        <provider
+            android:name=".ShareProvider"
+            android:exported="false"
+            android:grantUriPermissions="true"
+            android:authorities="uk.co.shifthq.aggrochess.files" />
+    </application>
+</manifest>

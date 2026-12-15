@@ -1,6 +1,6 @@
 [package]
 name = "aggro_chess"
-version = "4.7.0"
+version = "5.0.0-dev.1"
 edition = "2021"
 
 [dependencies]
