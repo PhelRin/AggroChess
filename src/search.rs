@@ -974,6 +974,12 @@ pub static QUIET_TRIES: AtomicI32 = AtomicI32::new(3);
 /// Tal mode (mate-threat extensions) inside Tal's look.
 pub static LOOK_TAL: AtomicBool = AtomicBool::new(false);
 pub static DRAW_ESCAPE: AtomicI32 = AtomicI32::new(2);
+/// A best score this close to the draw score counts as a draw for the draw escapes (the
+/// fifty-move fade and repetitions a few plies apart make a draw score drift; 0 = exactly).
+pub static DRAWISH: AtomicI32 = AtomicI32::new(0);
+/// The draw escape below the root applies in endgames with at most this much non-pawn
+/// material a side (centipawns).
+pub static DRAW_ESC_NPM: AtomicI32 = AtomicI32::new(500);
 
 fn minor_ending(board: &Board) -> bool {
     if !(board.pieces(Piece::Rook) | board.pieces(Piece::Queen)).is_empty() {
@@ -1812,13 +1818,15 @@ impl Searcher {
         let mut sac_researches = 0;
         let mut draw_researches = 0;
         let draw_here = self.draw_score(board);
+        let dm = DRAWISH.load(Ordering::Relaxed);
+        let drawish = |b: i32| if dm == 0 { b == draw_here } else { b > -INF && (b - draw_here).abs() <= dm };
         // only in endgames, where "no progress" is the danger (in the middlegame a draw on
         // the board is a perpetual, and the other moves are searched well enough)
         let draw_escape = if pv_node
             && depth >= 10
             && board.pieces(Piece::Queen).is_empty()
-            && eval::non_pawn_material(board, Color::White) <= 500
-            && eval::non_pawn_material(board, Color::Black) <= 500
+            && eval::non_pawn_material(board, Color::White) <= DRAW_ESC_NPM.load(Ordering::Relaxed)
+            && eval::non_pawn_material(board, Color::Black) <= DRAW_ESC_NPM.load(Ordering::Relaxed)
         {
             if deep() { DRAW_ESCAPE.load(Ordering::Relaxed) } else { 0 }
         } else if root && depth >= 10 && deep() {
@@ -2064,7 +2072,7 @@ impl Searcher {
                 && deep()
                 && depth >= 10
                 && ROOT_DRAW_ESCAPE.load(Ordering::Relaxed) > 0
-                && (best_score == draw_here || (best_score > -INF && best_score <= -ROOT_FULL_BELOW.load(Ordering::Relaxed)));
+                && (drawish(best_score) || (best_score > -INF && best_score <= -ROOT_FULL_BELOW.load(Ordering::Relaxed)));
             if !noprune(16) && depth >= 3 && move_count > 1 + root as usize && (quiet || !see_ge(board, m, 0)) && !full_sac && !no_draw_lmr && !boxed && !disagree {
                 let mut r = self.lmr[depth.min(63) as usize][move_count.min(63)];
                 if !improving {
@@ -2138,7 +2146,7 @@ impl Searcher {
                 && depth >= 10
                 && draw_researches < draw_escape
                 && stm == self.root_color
-                && best_score == draw_here
+                && drawish(best_score)
                 && score > best_score - if root { 1000 } else { 300 }
                 && !self.stop.load(Ordering::Relaxed)
             {

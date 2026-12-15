@@ -315,6 +315,16 @@ pub fn uci_loop() {
                                 search::EG_LMR.store(v, Ordering::Relaxed);
                             }
                         }
+                        "x_drawish" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::DRAWISH.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_drawnpm" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::DRAW_ESC_NPM.store(v, Ordering::Relaxed);
+                            }
+                        }
                         "x_drawesc" => {
                             if let Ok(v) = value.trim().parse::<i32>() {
                                 search::DRAW_ESCAPE.store(v, Ordering::Relaxed);
