@@ -17,15 +17,23 @@ import java.io.FileNotFoundException;
 public class EngineProvider extends ContentProvider {
     @Override public boolean onCreate() { return true; }
 
-    @Override
-    public AssetFileDescriptor openAssetFile(Uri uri, String mode) throws FileNotFoundException {
+    private File engine(Uri uri) throws FileNotFoundException {
         String name = uri.getLastPathSegment();
         if (name == null || name.contains("/") || !name.startsWith("lib") || !name.endsWith(".so")) {
             throw new FileNotFoundException("no such engine");
         }
-        File f = new File(getContext().getApplicationInfo().nativeLibraryDir, name);
-        ParcelFileDescriptor pfd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
+        return new File(getContext().getApplicationInfo().nativeLibraryDir, name);
+    }
+
+    @Override
+    public AssetFileDescriptor openAssetFile(Uri uri, String mode) throws FileNotFoundException {
+        ParcelFileDescriptor pfd = ParcelFileDescriptor.open(engine(uri), ParcelFileDescriptor.MODE_READ_ONLY);
         return new AssetFileDescriptor(pfd, 0, AssetFileDescriptor.UNKNOWN_LENGTH);
+    }
+
+    @Override
+    public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+        return ParcelFileDescriptor.open(engine(uri), ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
     @Override public String getType(Uri uri) { return "application/x-chess-engine"; }

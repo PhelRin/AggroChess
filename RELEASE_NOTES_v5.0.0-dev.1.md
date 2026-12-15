@@ -10,7 +10,7 @@ The APK is now a real app. Install it and **AggroChess** shows up on your home s
 - **Still an engine for other apps:** DroidFish and other chess apps that load outside engines still find it, now as "AggroChess 5.0.0-dev.1".
 - **It replaces the old app:** it installs as an update over the 4.7.0 "AggroChess Engine" app. The engine's name changed, so DroidFish may ask you to pick it again.
 
-The engine inside the app is the WebAssembly build of 5.0 Dev 1 (one thread). DroidFish and other chess apps get the native ARM build.
+The engine inside the app is the WebAssembly build of 5.0 Dev 1 (one thread). DroidFish and other chess apps get the native build (ARM, or x86-64 on Chromebooks and emulators).
 
 ## What changed in the engine
 
@@ -42,7 +42,7 @@ Each result is within the noise, but both lean below zero, which is why this is 
 
 - `aggro_chess.exe`: Windows (64-bit), UCI engine.
 - `aggro_chess-linux-x86_64`: Linux (64-bit, glibc 2.34 or newer), UCI engine.
-- `AggroChess-5.0.0-dev.1.apk`: Android 7.0 or newer, 64-bit and 32-bit ARM. On the phone, open the file and allow the install when Android asks.
+- `AggroChess-5.0.0-dev.1.apk`: Android 7.0 or newer (ARM 64-bit and 32-bit, and x86-64). On the phone, open the file and allow the install when Android asks.
 - `AggroChess-5.0.0-dev.1-wasm.zip`: the WebAssembly build with its source, for web projects.
 
 SHA-256 checksums are in `SHA256SUMS.txt`.

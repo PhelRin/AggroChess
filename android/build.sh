@@ -1,7 +1,12 @@
 #!/bin/bash
 # Builds the AggroChess Android app (unsigned, aligned):
-#   android/build.sh <playaggro site checkout> <engine .wasm> <arm64 engine> <armv7 engine> <versionName> <versionCode> <out.apk>
+#   [X86_64=<x86_64 engine>] android/build.sh <playaggro site checkout> <engine .wasm> <arm64 engine> <armv7 engine> <versionName> <versionCode> <out.apk>
 # Needs ANDROID_HOME with build-tools 35.0.0 and platforms;android-35, and a JDK (javac).
+# The .wasm must load in older Android WebViews (83 was tested): build it with
+#   RUSTFLAGS="-C target-cpu=mvp" cargo build --release --target wasm32-unknown-unknown
+# and pass it through binaryen, which also re-encodes it in the form old engines accept:
+#   wasm-opt in.wasm --mvp-features --enable-bulk-memory --enable-bulk-memory-opt --enable-sign-ext \
+#     --enable-mutable-globals --enable-nontrapping-float-to-int --strip-target-features -O2 -o out.wasm
 # Sign the result with apksigner and the AggroChess key (every update needs the same key).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -45,12 +50,16 @@ PY
 mkdir -p "$B/apk/lib/arm64-v8a" "$B/apk/lib/armeabi-v7a"
 cp "$ARM64" "$B/apk/lib/arm64-v8a/libaggrochess.so"
 cp "$ARMV7" "$B/apk/lib/armeabi-v7a/libaggrochess.so"
+TARGETS="arm64-v8a|armeabi-v7a"
+if [ -n "${X86_64:-}" ]; then   # optional: x86_64-linux-android engine (Chromebooks, emulators)
+    mkdir -p "$B/apk/lib/x86_64"; cp "$X86_64" "$B/apk/lib/x86_64/libaggrochess.so"; TARGETS="$TARGETS|x86_64"
+fi
 mkdir -p "$B/res"; cp -r "$HERE/res/." "$B/res/"
 mkdir -p "$B/res/xml"
 cat > "$B/res/xml/enginelist.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <enginelist>
-    <engine name="AggroChess $VNAME" filename="libaggrochess.so" target="arm64-v8a|armeabi-v7a" />
+    <engine name="AggroChess $VNAME" filename="libaggrochess.so" target="$TARGETS" />
 </enginelist>
 XML
 
