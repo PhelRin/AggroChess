@@ -927,6 +927,11 @@ pub static ROOT_RESEARCH_MAX: AtomicI32 = AtomicI32::new(3);
 pub static ROOT_FULL_BELOW: AtomicI32 = AtomicI32::new(100_000);
 /// Endgame bishops that cannot move at all are worth this much less (centipawns, 0 = off).
 pub static DEAD_BISHOP: AtomicI32 = AtomicI32::new(200);
+/// A piece pinned for good (see `eval::frozen_pin`) counts this many percent less. 0 = off.
+pub static FROZEN_PIN: AtomicI32 = AtomicI32::new(100);
+/// What the search does about a pin for good (bits): 1 the pinned side does not pass, 2 the
+/// side holding the pin has no move pruned or reduced, 4 no reverse futility for the pinned side.
+pub static FROZEN_MODE: AtomicI32 = AtomicI32::new(7);
 /// Minor-piece endgames (at most one minor per side, no rooks or queens): the net saw few of
 /// them and misjudges passed pawns against a lone bishop, so the classical evaluation (which
 /// knows about passers, their king support and the square rule) is mixed in.
@@ -977,6 +982,8 @@ pub static DRAW_ESCAPE: AtomicI32 = AtomicI32::new(2);
 /// A best score this close to the draw score counts as a draw for the draw escapes (the
 /// fifty-move fade and repetitions a few plies apart make a draw score drift; 0 = exactly).
 pub static DRAWISH: AtomicI32 = AtomicI32::new(0);
+/// Values that hang on a repetition with a position above the node are not kept in the table.
+pub static GHI: AtomicBool = AtomicBool::new(false);
 /// The draw escape below the root applies in endgames with at most this much non-pawn
 /// material a side (centipawns).
 pub static DRAW_ESC_NPM: AtomicI32 = AtomicI32::new(500);
@@ -1025,6 +1032,17 @@ pub static NET_ALWAYS: AtomicBool = AtomicBool::new(true);
 pub static DEEP: AtomicBool = AtomicBool::new(false);
 /// Thinking time per move (ms of the hard limit) from which deep mode is on.
 pub static DEEP_MIN_MS: AtomicI32 = AtomicI32::new(4000);
+
+/// Debug: AGGRO_TRACE="e2e4 e7e5 ..." prints what the search does at the node this line leads
+/// to (from root depth AGGRO_TRACE_D on).
+fn trace_line() -> &'static [String] {
+    static T: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::env::var("AGGRO_TRACE").map(|v| v.split_whitespace().map(|x| x.to_string()).collect()).unwrap_or_default())
+}
+fn trace_depth() -> i32 {
+    static D: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var("AGGRO_TRACE_D").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
 
 #[inline]
 fn deep() -> bool {
@@ -1190,6 +1208,13 @@ pub struct Searcher {
     nmp_color: Color,
     /// How often this search has cleared the table for a second look (see `aspiration`).
     second_looks: u32,
+    /// Repetition bookkeeping: the lowest ply of a position on the current path that a draw by
+    /// repetition found below the node being searched went back to (usize::MAX: none). A value
+    /// that hangs on such a position above the node is only true on this path.
+    rep_taint: usize,
+    /// number of positions before the root in `hashes`
+    hist_base: usize,
+    trace_ply: Option<usize>,
 }
 
 #[inline]
@@ -1237,6 +1262,9 @@ impl Searcher {
             nmp_min_ply: 0,
             nmp_color: Color::White,
             second_looks: 0,
+            rep_taint: usize::MAX,
+            hist_base: 0,
+            trace_ply: None,
             mate: None,
             mate_probed: std::collections::HashMap::new(),
             mate_base: 0,
@@ -1330,6 +1358,10 @@ impl Searcher {
             if mix > 0 && minor_ending(board) {
                 v = (v * (100 - mix) + eval::evaluate(board) * mix) / 100;
             }
+            let frozen = FROZEN_PIN.load(Ordering::Relaxed);
+            if frozen > 0 && deep() {
+                v += eval::frozen_pin_adj(board, frozen);
+            }
             // No progress for many moves means a fortress or a shuffle: the evaluation fades
             // towards a draw as the fifty-move count grows (deep searches only)
             if RULE50_FADE.load(Ordering::Relaxed) && deep() {
@@ -1390,18 +1422,21 @@ impl Searcher {
         }
     }
 
-    fn is_repetition(&self, board: &Board) -> bool {
+    /// A repetition of an earlier position: `Some(ply)` of that position on the current path
+    /// (`usize::MAX` for a position of the game before the root, which is the same on every
+    /// path of this search).
+    fn repetition_ply(&self, board: &Board) -> Option<usize> {
         let h = board.hash();
         let n = self.hashes.len();
         let limit = (board.halfmove_clock() as usize).min(n);
         let mut i = 2;
         while i <= limit {
             if self.hashes[n - i] == h {
-                return true;
+                return Some(if n - i >= self.hist_base { n - i - self.hist_base } else { usize::MAX });
             }
             i += 2;
         }
-        false
+        None
     }
 
     #[inline]
@@ -1549,7 +1584,36 @@ impl Searcher {
         self.pv_len[ply] = next_len.min(MAX_PLY);
     }
 
-    pub fn search(&mut self, board: &Board, mut depth: i32, mut alpha: i32, mut beta: i32, ply: usize, cut_node: bool) -> i32 {
+    pub fn search(&mut self, board: &Board, depth: i32, alpha: i32, beta: i32, ply: usize, cut_node: bool) -> i32 {
+        if ply == 0 {
+            self.hist_base = self.hashes.len();
+        }
+        let outer = self.rep_taint;
+        self.rep_taint = usize::MAX;
+        let tr = trace_line();
+        let on = !tr.is_empty()
+            && ply == tr.len()
+            && self.root_depth >= trace_depth()
+            && (0..ply).all(|i| self.stack[i].mv.map_or(tr[i] == "null", |m| format!("{}", m) == tr[i]));
+        let outer_trace = self.trace_ply;
+        self.trace_ply = if on { Some(ply) } else { None };
+        if on {
+            eprintln!("trace  eval {} in_check {} {}", self.static_eval(board, ply), !board.checkers().is_empty(), board);
+            eprintln!("trace> rd {} depth {} window [{}, {}] cut {} tt {:?}", self.root_depth, depth, alpha, beta, cut_node, self.tt.probe(board.hash()));
+        }
+        let r = self.search_inner(board, depth, alpha, beta, ply, cut_node);
+        if on {
+            eprintln!("trace< rd {} depth {} window [{}, {}] -> {} taint {}", self.root_depth, depth, alpha, beta, r, self.rep_taint as i64);
+        }
+        self.trace_ply = outer_trace;
+        // what this node's value hangs on above it is passed up; a cycle that closes at this
+        // node or below it is this position's own business
+        let t = self.rep_taint;
+        self.rep_taint = outer.min(if t < ply { t } else { usize::MAX });
+        r
+    }
+
+    fn search_inner(&mut self, board: &Board, mut depth: i32, mut alpha: i32, mut beta: i32, ply: usize, cut_node: bool) -> i32 {
         let pv_node = beta - alpha > 1;
         let root = ply == 0;
         self.pv_len[ply] = ply;
@@ -1575,7 +1639,10 @@ impl Searcher {
             if self.stop.load(Ordering::Relaxed) {
                 return 0;
             }
-            if self.is_repetition(board) {
+            if let Some(at) = self.repetition_ply(board) {
+                if GHI.load(Ordering::Relaxed) {
+                    self.rep_taint = self.rep_taint.min(at);
+                }
                 return self.draw_score(board);
             }
             if board.halfmove_clock() >= 100 || eval::is_insufficient_material(board) {
@@ -1699,10 +1766,20 @@ impl Searcher {
         // to find the one square that holds, so none of its moves are pruned or reduced, and
         // it never passes.
         let boxed = deep() && STALEMATE_BOX.load(Ordering::Relaxed) && !in_check && eval::stalemate_boxed(board, stm);
+        // A pin for good (see `eval::frozen_pin`): the pinned side has little it can do, so a
+        // pass tells nothing about its position (zugzwang decides these), and the side holding
+        // the pin wins by quiet moves alone, so none of them are pruned or reduced away.
+        let fmode = FROZEN_MODE.load(Ordering::Relaxed);
+        let (frozen_stm, frozen_them) = if deep() && fmode != 0 && board.pieces(Piece::Queen).is_empty() {
+            (eval::frozen_pin(board, stm).is_some(), eval::frozen_pin(board, !stm).is_some())
+        } else {
+            (false, false)
+        };
+        let binder = frozen_them && fmode & 2 != 0;
 
         if !pv_node && !in_check && excluded.is_none() && !threatened {
             // reverse futility pruning
-            if !noprune(1) && depth <= 8 && eval_est.abs() < MATE_BOUND && eval_est - (80 * depth - 60 * improving as i32) >= beta {
+            if !noprune(1) && !(frozen_stm && fmode & 4 != 0) && depth <= 8 && eval_est.abs() < MATE_BOUND && eval_est - (80 * depth - 60 * improving as i32) >= beta {
                 return eval_est;
             }
             // razoring
@@ -1724,6 +1801,7 @@ impl Searcher {
                 && beta.abs() < MATE_BOUND
                 && !(self.tal_mode() && king_trapped(board, stm))
                 && !boxed
+                && !(frozen_stm && fmode & 1 != 0)
                 && !(deep() && ZUGZWANG_GUARD.load(Ordering::Relaxed) && lone_piece(board, stm))
                 && (ply >= self.nmp_min_ply || stm != self.nmp_color)
             {
@@ -1906,7 +1984,7 @@ impl Searcher {
             let hist = if quiet { self.quiet_score(board, m, ply) } else { 0 };
 
             // ---- pruning at shallow depth ----
-            if !noprune(8) && !root && best_score > -MATE_BOUND && has_pieces && !boxed && !disagree {
+            if !noprune(8) && !root && best_score > -MATE_BOUND && has_pieces && !boxed && !binder && !disagree {
                 let lmr_d = (depth - 1 - self.lmr[depth.min(63) as usize][move_count.min(63)]).max(0);
                 if quiet && !gives_check {
                     let lmp = move_count as i32 > lmp_limit && !attacks_zone;
@@ -2073,7 +2151,7 @@ impl Searcher {
                 && depth >= 10
                 && ROOT_DRAW_ESCAPE.load(Ordering::Relaxed) > 0
                 && (drawish(best_score) || (best_score > -INF && best_score <= -ROOT_FULL_BELOW.load(Ordering::Relaxed)));
-            if !noprune(16) && depth >= 3 && move_count > 1 + root as usize && (quiet || !see_ge(board, m, 0)) && !full_sac && !no_draw_lmr && !boxed && !disagree {
+            if !noprune(16) && depth >= 3 && move_count > 1 + root as usize && (quiet || !see_ge(board, m, 0)) && !full_sac && !no_draw_lmr && !boxed && !binder && !disagree {
                 let mut r = self.lmr[depth.min(63) as usize][move_count.min(63)];
                 if !improving {
                     r += 1;
@@ -2170,8 +2248,15 @@ impl Searcher {
             }
             if root && DBG_ROOT.load(Ordering::Relaxed) {
                 eprintln!("dbgroot d{} {} score {} window [{}, {}] best {} nodes {}", depth, m, score, alpha, beta, best_score, self.nodes);
+                if std::env::var("AGGRO_DBGPV").map_or(false, |v| v == format!("{}", m)) {
+                    let pv: Vec<String> = (1..self.pv_len[1]).filter_map(|i| self.pv[1][i]).map(|x| format!("{}", x)).collect();
+                    eprintln!("dbgpv {}", pv.join(" "));
+                }
             }
 
+            if self.trace_ply == Some(ply) {
+                eprintln!("trace    {} -> {} (alpha {} best {}) nodes {}", m, score, alpha, best_score, self.nodes);
+            }
             if score > best_score {
                 best_score = score;
                 if score > alpha {
@@ -2224,7 +2309,11 @@ impl Searcher {
             }
         }
 
-        if excluded.is_none() {
+        // A value that hangs on a repetition with a position above this node is true on this
+        // path only, so it is not kept: kept, a draw found by shuffling back to an earlier
+        // position is handed to every other path that reaches this position, at whatever depth
+        // the shuffle was "searched" to, and progress that needs real depth is never looked for.
+        if excluded.is_none() && self.rep_taint >= ply {
             let bound = if best_score >= beta {
                 Bound::Lower
             } else if pv_node && best_score > orig_alpha {

@@ -315,6 +315,19 @@ pub fn uci_loop() {
                                 search::EG_LMR.store(v, Ordering::Relaxed);
                             }
                         }
+                        "x_frozen" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::FROZEN_PIN.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_frozenmode" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::FROZEN_MODE.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_ghi" => {
+                            search::GHI.store(value.trim() == "true", Ordering::Relaxed);
+                        }
                         "x_drawish" => {
                             if let Ok(v) = value.trim().parse::<i32>() {
                                 search::DRAWISH.store(v, Ordering::Relaxed);
@@ -756,6 +769,7 @@ pub fn uci_loop() {
             "d" => {
                 out!("{}", board);
                 out!("stalemate box: {:?}", crate::eval::stalemate_box_scale(&board));
+                out!("frozen pin: white {:?} black {:?}", crate::eval::frozen_pin(&board, cozy_chess::Color::White), crate::eval::frozen_pin(&board, cozy_chess::Color::Black));
                 out!("eval (side to move): {} (nnue {}, personality {}, classical {})", crate::nnue::evaluate_fresh(&board) + crate::eval::personality(&board), crate::nnue::evaluate_fresh(&board), crate::eval::personality(&board), crate::eval::evaluate(&board));
             }
             _ => {}

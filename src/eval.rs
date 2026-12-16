@@ -1355,6 +1355,167 @@ pub fn dead_bishop_adj(board: &Board, cp: i32) -> i32 {
     adj
 }
 
+/// All men of both colours attacking `sq` with `occ` on the board.
+fn attackers_of(board: &Board, sq: Square, occ: BitBoard) -> BitBoard {
+    (cozy_chess::get_knight_moves(sq) & board.pieces(Piece::Knight))
+        | (cozy_chess::get_king_moves(sq) & board.pieces(Piece::King))
+        | (cozy_chess::get_rook_moves(sq, occ) & (board.pieces(Piece::Rook) | board.pieces(Piece::Queen)))
+        | (cozy_chess::get_bishop_moves(sq, occ) & (board.pieces(Piece::Bishop) | board.pieces(Piece::Queen)))
+        | (cozy_chess::get_pawn_attacks(sq, Color::White) & board.colored_pieces(Color::Black, Piece::Pawn))
+        | (cozy_chess::get_pawn_attacks(sq, Color::Black) & board.colored_pieces(Color::White, Piece::Pawn))
+}
+
+/// A pawn of `c` could one day attack `sq` (by marching straight on; captures aside).
+fn pawn_can_reach_attack(board: &Board, c: Color, sq: Square) -> bool {
+    let r = sq.rank() as i32;
+    for p in board.colored_pieces(c, Piece::Pawn) {
+        let df = (p.file() as i32 - sq.file() as i32).abs();
+        if df != 1 {
+            continue;
+        }
+        let pr = p.rank() as i32;
+        let ok = if c == Color::White { pr <= r - 1 } else { pr >= r + 1 };
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// A side tied hand and foot. A piece of `s` is pinned to its king and cannot get out: it
+/// cannot take the pinning piece (or taking loses to a pawn that retakes and queens), nothing
+/// but the king guards it, and the king cannot step off the line and still guard it. That much
+/// is a *tied pin*: the search treats it with care (the pinned side has few useful moves, so
+/// zugzwang decides, and the side holding the pin wins by quiet moves).
+///
+/// The side is *bound* when on top of that nothing can ever come to help: the squares from
+/// which the king would still guard the piece are shut for good (its own blocked pawns, enemy
+/// pawns' attacks), every other piece is itself tied to watching the queening square of a pawn
+/// on the seventh, and no pawn can come to attack the pinning piece or the pawns the bind
+/// rests on. A bound side's pinned piece only watches, yet the net counts it in full.
+///
+/// Endgames without queens. Returns the pinned piece and whether the side is bound.
+pub fn frozen_pin(board: &Board, s: Color) -> Option<(Piece, bool)> {
+    if !board.pieces(Piece::Queen).is_empty() {
+        return None;
+    }
+    let e = !s;
+    let occ = board.occupied();
+    let own = board.colors(s);
+    let enemy = board.colors(e);
+    let pawns = board.pieces(Piece::Pawn);
+    let ksq = board.king(s);
+    let pinners = (cozy_chess::get_rook_moves(ksq, BitBoard::EMPTY) & board.colored_pieces(e, Piece::Rook))
+        | (cozy_chess::get_bishop_moves(ksq, BitBoard::EMPTY) & board.colored_pieces(e, Piece::Bishop));
+    let mut tied = None;
+    'pin: for a in pinners {
+        let between = cozy_chess::get_between_rays(a, ksq);
+        let blockers = between & occ;
+        if blockers.len() != 1 || (blockers & own).is_empty() {
+            continue;
+        }
+        let p = blockers.into_iter().next().unwrap();
+        let pt = board.piece_on(p).unwrap();
+        if pt == Piece::Pawn {
+            continue;
+        }
+        let at = board.piece_on(a).unwrap();
+        let a_att = attackers_of(board, a, occ);
+        // the pinning piece is attacked by nothing but (maybe) the pinned piece itself
+        if !(a_att & own & !p.bitboard()).is_empty() {
+            continue;
+        }
+        // squares the bind rests on: the pinning piece, and the pawns that hold it together
+        let mut key: Vec<Square> = vec![a];
+        if pt == at {
+            // it could take: only a pawn that retakes and queens makes that no way out
+            let last = if e == Color::White { cozy_chess::Rank::Eighth } else { cozy_chess::Rank::First };
+            let pawn_def = a_att & enemy & pawns;
+            if a.rank() != last || pawn_def.is_empty() {
+                continue;
+            }
+            key.extend(pawn_def);
+        }
+        // the pinned piece has no guard but its king
+        if !(attackers_of(board, p, occ) & own & !ksq.bitboard()).is_empty() {
+            continue;
+        }
+        // the king cannot step off the line and still hold the piece
+        let line = cozy_chess::get_line_rays(a, ksq);
+        let occ_nk = occ & !ksq.bitboard();
+        let mut shut_for_good = true;
+        for t in cozy_chess::get_king_moves(ksq) & !line & cozy_chess::get_king_moves(p) {
+            let att = attackers_of(board, t, occ_nk) & enemy;
+            if own.has(t) {
+                // an own man in the way: for good only if it is a pawn blocked by an enemy pawn
+                let ahead = forward(t.bitboard().0, s);
+                if !(pawns.has(t) && ahead & (enemy & pawns).0 != 0) {
+                    shut_for_good = false;
+                } else {
+                    key.push(Square::index(ahead.trailing_zeros() as usize));
+                }
+                continue;
+            }
+            if att.is_empty() {
+                continue 'pin; // the king steps aside and holds the piece
+            }
+            let by_pawn = att & pawns;
+            if by_pawn.is_empty() {
+                shut_for_good = false;
+            } else {
+                key.extend(by_pawn);
+            }
+        }
+        if tied.is_none() {
+            tied = Some((pt, false));
+        }
+        if !shut_for_good {
+            continue;
+        }
+        // every other piece is tied to the queening square of a pawn on the seventh
+        let seventh = if e == Color::White { cozy_chess::Rank::Seventh } else { cozy_chess::Rank::Second };
+        let runners = enemy & pawns & seventh.bitboard();
+        let others = own & !pawns & !ksq.bitboard() & !p.bitboard();
+        for o in others {
+            let mut watch = false;
+            for d in runners {
+                let q = Square::index(forward(d.bitboard().0, e).trailing_zeros() as usize);
+                let on_q = attackers_of(board, q, occ) & own & !p.bitboard();
+                let holds = o == q || on_q.has(o);
+                // the only one watching (or blocking) it, and the pawn itself is out of reach
+                let alone = (on_q & !o.bitboard()).is_empty() && (!own.has(q) || o == q);
+                if holds && alone && (attackers_of(board, d, occ) & own).is_empty() {
+                    watch = true;
+                    key.push(d);
+                    break;
+                }
+            }
+            if !watch {
+                continue 'pin;
+            }
+        }
+        // no pawn can come to attack what the bind rests on, or to guard the pinned piece
+        if key.iter().any(|&k| pawn_can_reach_attack(board, s, k)) || pawn_can_reach_attack(board, s, p) {
+            continue;
+        }
+        return Some((pt, true));
+    }
+    tied
+}
+
+/// The correction for a bound side (centipawns, side to move's view): `pct` percent of the
+/// pinned piece's value.
+pub fn frozen_pin_adj(board: &Board, pct: i32) -> i32 {
+    let mut adj = 0;
+    for c in [Color::White, Color::Black] {
+        if let Some((pt, true)) = frozen_pin(board, c) {
+            let v = SEE_VALUE[pt as usize] * pct / 100;
+            adj += if c == board.side_to_move() { -v } else { v };
+        }
+    }
+    adj
+}
+
 /// Stalemate fortress (the Rxh1!/Nc6! studies): one side has a king without a single move,
 /// pawns that can never move, and one piece left. Taking that piece stalemates it, so whatever
 /// the other side has extra (material, or just passed pawns) is worth little: when the boxed
