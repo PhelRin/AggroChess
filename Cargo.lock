@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aggro_chess"
-version = "5.0.0-dev.1"
+version = "5.0.0"
 dependencies = [
  "cozy-chess",
  "polyglot-book-rs",

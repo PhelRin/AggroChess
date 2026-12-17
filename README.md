@@ -2,10 +2,10 @@
 
 **AggroChess** is an aggressive, sacrificial chess engine written in Rust, in the spirit of Mikhail Tal. It is built to be *fun to play against*: it castles into attacks, throws pawns at your king, keeps pieces on the board, avoids draws, and will happily give up material to rip your king open. The goal is not to beat Stockfish. The goal is to play the kind of chess people enjoy losing to (and occasionally beating).
 
-Current version: **4.7.0**. Development build: **5.0 Dev 1** (pre-release). What changed in each version is on the [Releases](https://github.com/PhelRin/AggroChess/releases) page.
+Current version: **5.0.0**. What changed in each version is on the [Releases](https://github.com/PhelRin/AggroChess/releases) page.
 
 * **Play it in your browser:** https://playaggro.netlify.app/ (game review, clocks, premoves, play from any position, share links and highlight clips).
-* **Play it on Android:** the APK in the [5.0 Dev 1 pre-release](https://github.com/PhelRin/AggroChess/releases/tag/v5.0.0-dev.1) is an app: install it and play AggroChess offline. Chess apps such as DroidFish can also use it as their engine.
+* **Play it on Android:** the APK in the [latest release](https://github.com/PhelRin/AggroChess/releases/latest) is an app: install it and play AggroChess offline. Chess apps such as DroidFish can also use it as their engine.
 * **Watch it solve puzzles:** https://playaggro.netlify.app/puzzles.html
 * **Use it in a chess GUI:** download `aggro_chess.exe` (Windows) or `aggro_chess-linux-x86_64` (Linux) from the latest release. It is a standard UCI engine, so it works in Coliseum, Arena, Cute Chess, BanksiaGUI, lichess-bot and others. The release also has a WebAssembly build for web projects.
 
@@ -15,9 +15,14 @@ Current version: **4.7.0**. Development build: **5.0 Dev 1** (pre-release). What
 
 AggroChess keeps track of whether it has sacrificed yet in the current game. Until it has, its appetite for a sacrifice grows from move 20, and faster once the game is decided either way. After that, extra sacrifices have to be close to sound on their own.
 
+A game should not end before its sacrifice, so until it has made one:
+
+* **It turns draws down.** A draw counts for less, and less again when the position has already been on the board once, so it plays on from a slightly worse position instead of repeating moves. It does not throw a piece to do so.
+* **A won game pays on the way out.** With a forced mate in hand it looks for a move that gives up two pawns' worth or more and still wins outright. A sacrifice that has to be taken is always played; one that can be declined is offered at most three times a game, and then it just mates.
+
 What counts as a sacrifice: the mover is at least 1.5 pawns down after the opponent's reply. A piece, the exchange and two pawns count; a single pawn does not. Material won back by force (a fork, a discovered attack, a mating net) still counts. Taking straight back on the same square is a trade and does not.
 
-Against its own previous version it sacrificed in 198 of 200 games; the two without one were over in 21 and 27 moves.
+Against 5.0 Dev 1 at 40+0.4 it sacrificed in 393 of 400 games (Dev 1 in 387). Of its seven without one, two were lost on the clock when the test PC stalled, four were draws it could not turn down (two perpetual checks and two dead endings), and one was a king-and-queen mate with nothing left to give.
 
 ### It plays the famous sacrifices
 
@@ -40,9 +45,9 @@ Given 30 seconds on one core, it finds all twelve positions of `tests/famous.epd
 | Amann's study, 1.Qd8!! | 8 / 8 |
 | The Rxh1 study, 1.Rxh1!! | 7 / 8 |
 | Salai's study, 1.f4!! | 8 / 8 |
-| Smyslov's study, 1.f6!! | 0 / 8 |
+| Smyslov's study, 1.f6!! | 8 / 8 |
 
-The positions are in `tests/`. For comparison, Stockfish 17.1 was given the first seven at the same setting (30 seconds, one core) when they were added: it missed both Plaskett positions, the Weird Check and Friedel's study, found Qf6+ in one of two runs, and held Penrose's fortress while scoring it as lost. That is one setting; with more threads or more time its results can differ.
+The positions are in `tests/`. For comparison, Stockfish 17.1 was given the first seven at the same setting (30 seconds, one core) when they were added: it missed both Plaskett positions, the Weird Check and Friedel's study, found Qf6+ in one of two runs, and held Penrose's fortress while scoring it as lost. That is one setting; with more threads or more time its results can differ. Stockfish 16, given Smyslov's study for a minute on one core, played 1.c7 and scored it 0.00.
 
 How it finds them, when it has at least 4 seconds for a move:
 
@@ -50,6 +55,7 @@ How it finds them, when it has at least 4 seconds for a move:
 * **Rescue look:** in a lost endgame, every move that gives material back gets its own search, so a saving sacrifice or a stalemate is not pruned away.
 * **A mate prover** that hunts for a forced mate when it is down material near your king.
 * **Fortress knowledge:** locked pawn walls, sealed positions, stalemate boxes, bishops walled in by pawns.
+* **Tied pins:** a piece pinned to its king that cannot take the pinning piece, with a king that cannot step aside and still guard it. The pinned side has few useful moves left, so the search does not let it pass (zugzwang decides these positions) and does not prune or reduce the quiet moves of the side holding the pin. When nothing can ever break the pin, the pinned piece counts for nothing. That is Smyslov's 1.f6!!: Black ends up a piece ahead with a rook that can never move again.
 * **A second network** for endings with a buried bishop (see below).
 
 Fast games are not affected by any of that.
@@ -60,7 +66,7 @@ Fast games are not affected by any of that.
 * **Gives material back:** when you sacrificed first and it is ahead without clearly winning, returning some of it counts as a sacrifice too.
 * **Attacks:** a king-danger model that grows quadratically with the attackers, safe checks and holes around your king. Aggression (220%) multiplies the danger it creates against *your* king, not how it judges its own. A pawn on h6 or a6 against your castled king (the king clamp) is valued for the mate threats it brings later.
 * **Forcing moves first:** when moves are close, it prefers checks, captures and moves into your king zone.
-* **Avoids draws:** contempt 50, so it treats a draw as a small loss and plays on.
+* **Avoids draws:** contempt 50, so it treats a draw as a small loss and plays on. Until it has sacrificed in the game, a draw costs it more (see above).
 * **Finishes beautifully:** with a forced mate, it prefers a mate that starts with a sacrifice (a queen sacrifice above all) if that still mates within two moves of the fastest one. Instead of a plain Re8#, you get Qd8+! Bxd8 Re8#.
 * **Swindles when worse:** it looks at its best move plus up to five that are nearly as good, checks every reply you could make to each, and plays the one where most of your natural replies would throw your advantage away.
 * **Keeps pieces on:** every trade costs it, queen trades a lot, and more again when it is behind.
@@ -98,7 +104,7 @@ Using AggroChess in a project of your own? Open an issue and it can be added her
 
 * **Evaluation (`src/nnue.rs`, `src/eval.rs`):** an NNUE with 768 inputs (piece and square), a 256-neuron hidden layer for each side, SCReLU activation and 8 output buckets by the number of pieces on the board, updated incrementally as the search makes moves. It was trained **only on AggroChess's own self-play games**: no Stockfish or Leela data, no outside nets. The personality (king danger against *your* king, trade aversion, pieces aimed at the king) is added on top of it. A classical evaluation takes over against a bare king and in pawnless endgames with five pieces or fewer.
 * **A second network (`aggro-ocb.nnue`):** opposite-coloured bishop endings in which one bishop is buried behind its own pawns are judged by a network of their own (the main network trained further). The positions it learned from were labelled by long AggroChess searches, not by game results; `trainer/themes/` has the recipe. The main network is used everywhere else.
-* **Search (`src/search.rs`):** iterative deepening, aspiration windows, principal variation search, a lock-free shared hash table and Lazy SMP. Null-move pruning, reverse futility pruning, razoring, late move reductions and pruning, singular extensions. Static-exchange pruning is lenient for moves into the enemy king zone, so sacrifices are searched deeply enough to be proven. On top of that, at long thinks: Tal's look, the rescue look and the mate prover (`src/matesearch.rs`).
+* **Search (`src/search.rs`):** iterative deepening, aspiration windows, principal variation search, a lock-free shared hash table and Lazy SMP. Null-move pruning, reverse futility pruning, razoring, late move reductions and pruning, singular extensions. The history tables are kept from one move of a game to the next, and in fast searches a correction history adjusts the static evaluation by how far off it was in positions with the same pawns. Static-exchange pruning is lenient for moves into the enemy king zone, so sacrifices are searched deeply enough to be proven. On top of that, at long thinks: Tal's look, the rescue look and the mate prover (`src/matesearch.rs`).
 * **Training (`src/datagen.rs`, `trainer/`):** `aggro_chess datagen` plays self-play games with the personality off and writes quiet positions with the search score and the game result; `aggro_chess label` searches chosen positions far deeper and writes them with that score. The trainer is plain Rust with no outside libraries.
 
 ## UCI options

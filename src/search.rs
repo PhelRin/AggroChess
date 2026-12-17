@@ -256,7 +256,21 @@ pub fn clear_global_tt() {
             tt.clear();
         }
     }
+    *LEARNED.lock().unwrap() = None;
 }
+
+/// What one search has learned about which moves work (the history tables) is the next
+/// search's to start from: two plies on, most of it still holds. Cleared with the hash table
+/// (a new game).
+pub static KEEP_HISTORY: AtomicBool = AtomicBool::new(true);
+struct Learned {
+    history: Box<[[[i32; 64]; 64]; 2]>,
+    cont_hist: Vec<i16>,
+    capt_hist: Box<[[[i32; 6]; 64]; 12]>,
+    counter: Box<[[Option<Move>; 64]; 12]>,
+    corr_hist: Vec<i32>,
+}
+static LEARNED: std::sync::Mutex<Option<Learned>> = std::sync::Mutex::new(None);
 
 #[inline]
 fn score_to_tt(score: i32, ply: usize) -> i32 {
@@ -643,6 +657,8 @@ pub struct SacParams {
     pub chain: i32,
     /// winning with no sacrifice yet: any sacrifice that keeps the game won gets the full bonus
     pub win: bool,
+    /// extra contempt for a draw (on top of CONTEMPT) while the game has had no sacrifice
+    pub contempt: i32,
 }
 
 impl SacParams {
@@ -654,6 +670,7 @@ impl SacParams {
             any: false,
             chain: chain_bonus(),
             win: false,
+            contempt: 0,
         }
     }
 }
@@ -735,11 +752,31 @@ fn chain_bonus() -> i32 {
     if c < 0 { SACRIFICE_BONUS.load(Ordering::Relaxed) } else { c }
 }
 
+/// A game must not end before its sacrifice. Until AggroChess has made one, a draw is worth
+/// this much less to it (centipawns on top of CONTEMPT), and when the position on the board
+/// has been there before (one more time and the game is over) NOSAC_REPEAT_CONTEMPT less.
+/// It plays on; it does not throw a piece to do so (the appetite stays as it is). 0 = off.
+pub static NOSAC_CONTEMPT: AtomicI32 = AtomicI32::new(25);
+pub static NOSAC_REPEAT_CONTEMPT: AtomicI32 = AtomicI32::new(100);
+/// ...and a game that is won (a forced mate) or lost (being mated) without one gets it on the
+/// way out: see `owed_sacrifice`.
+pub static OWED_SAC: AtomicBool = AtomicBool::new(true);
+/// How often this game a mate has been put off for a sacrifice (reset with a new game).
+pub static OWED_OFFERS: AtomicI32 = AtomicI32::new(0);
+
 /// Sacrifice settings for a search from `board` (AggroChess to move).
 pub fn sac_params_for(board: &Board) -> SacParams {
+    sac_params_ex(board, false)
+}
+
+/// `repeated`: the position has already been on the board in this game.
+pub fn sac_params_ex(board: &Board, repeated: bool) -> SacParams {
     let mut p = SacParams::base();
     if p.bonus <= 0 || !SAC_PRESSURE.load(Ordering::Relaxed) {
         return p;
+    }
+    if GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0 {
+        p.contempt = if repeated { NOSAC_REPEAT_CONTEMPT.load(Ordering::Relaxed) } else { NOSAC_CONTEMPT.load(Ordering::Relaxed) }.max(0);
     }
     let (last_score, last_obj) = last_scores(board.side_to_move());
     if GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) > 0 {
@@ -982,6 +1019,16 @@ pub static DRAW_ESCAPE: AtomicI32 = AtomicI32::new(2);
 /// A best score this close to the draw score counts as a draw for the draw escapes (the
 /// fifty-move fade and repetitions a few plies apart make a draw score drift; 0 = exactly).
 pub static DRAWISH: AtomicI32 = AtomicI32::new(0);
+/// Correction history: percent of the learned correction that is applied (0 = off). Not in a
+/// long think: the studies are solved by searches that were tuned without it, and three of
+/// them (Plaskett's 1.Nf6+, Shirov's 47...Bh3, Amann's 1.Qd8) were lost with it on there.
+pub static CORR_HIST: AtomicI32 = AtomicI32::new(100);
+/// ...and of the corrections learned by each side's pieces (0 = off).
+pub static CORR_PIECES: AtomicI32 = AtomicI32::new(0);
+/// The largest difference one search result may teach it (centipawns).
+const CORR_LIMIT: i32 = 256;
+/// Entries of one correction table (pawns; White's pieces; Black's pieces), two a key (side to move).
+const CORR_SIZE: usize = 2 * 16384;
 /// Values that hang on a repetition with a position above the node are not kept in the table.
 pub static GHI: AtomicBool = AtomicBool::new(false);
 /// The draw escape below the root applies in endgames with at most this much non-pawn
@@ -1215,6 +1262,9 @@ pub struct Searcher {
     /// number of positions before the root in `hashes`
     hist_base: usize,
     trace_ply: Option<usize>,
+    /// Correction history: by pawn structure and side to move, how far the search's verdict
+    /// was from the static evaluation (in 1/256 centipawn).
+    corr_hist: Vec<i32>,
 }
 
 #[inline]
@@ -1265,6 +1315,7 @@ impl Searcher {
             rep_taint: usize::MAX,
             hist_base: 0,
             trace_ply: None,
+            corr_hist: vec![0; 3 * CORR_SIZE],
             mate: None,
             mate_probed: std::collections::HashMap::new(),
             mate_base: 0,
@@ -1414,7 +1465,7 @@ impl Searcher {
 
     #[inline]
     fn draw_score(&self, board: &Board) -> i32 {
-        let c = CONTEMPT.load(Ordering::Relaxed);
+        let c = CONTEMPT.load(Ordering::Relaxed) + self.sac.contempt;
         if board.side_to_move() == self.root_color {
             -c
         } else {
@@ -1442,6 +1493,57 @@ impl Searcher {
     #[inline]
     fn cont_index(prev: usize, cur: usize) -> usize {
         prev * 768 + cur
+    }
+
+    #[inline]
+    fn corr_index(board: &Board) -> usize {
+        let wp = board.colored_pieces(Color::White, Piece::Pawn).0;
+        let bp = board.colored_pieces(Color::Black, Piece::Pawn).0;
+        let k = wp.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ bp.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        ((k >> 50) as usize) * 2 + board.side_to_move() as usize
+    }
+
+    /// The pieces (not pawns) of one colour, for the second and third correction tables.
+    #[inline]
+    fn corr_piece_index(board: &Board, c: Color) -> usize {
+        let own = board.colors(c).0;
+        let k = (board.pieces(Piece::Knight).0 & own).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (board.pieces(Piece::Bishop).0 & own).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ (board.pieces(Piece::Rook).0 & own).wrapping_mul(0x1656_67B1_9E37_79F9)
+            ^ (board.pieces(Piece::Queen).0 & own).wrapping_mul(0x27D4_EB2F_1656_67C5)
+            ^ (board.pieces(Piece::King).0 & own).wrapping_mul(0x8546_1D5F_4B2C_9A3B);
+        CORR_SIZE * (1 + c as usize) + ((k >> 50) as usize) * 2 + board.side_to_move() as usize
+    }
+
+    /// The static evaluation with the correction history's adjustment.
+    #[inline]
+    fn corrected(&self, board: &Board, raw: i32) -> i32 {
+        let w = CORR_HIST.load(Ordering::Relaxed);
+        if w <= 0 || raw == EVAL_NONE || deep() {
+            return raw;
+        }
+        let mut c = self.corr_hist[Self::corr_index(board)] * w;
+        let w2 = CORR_PIECES.load(Ordering::Relaxed);
+        if w2 > 0 {
+            c += (self.corr_hist[Self::corr_piece_index(board, Color::White)] + self.corr_hist[Self::corr_piece_index(board, Color::Black)]) * w2;
+        }
+        (raw + c / (256 * 100)).clamp(-(MATE_BOUND - 2000), MATE_BOUND - 2000)
+    }
+
+    fn update_correction(&mut self, board: &Board, depth: i32, diff: i32) {
+        let w = (depth + 1).min(16);
+        let target = diff.clamp(-CORR_LIMIT, CORR_LIMIT) * 256;
+        let mut idx = [Self::corr_index(board), 0, 0];
+        let mut n = 1;
+        if CORR_PIECES.load(Ordering::Relaxed) > 0 {
+            idx[1] = Self::corr_piece_index(board, Color::White);
+            idx[2] = Self::corr_piece_index(board, Color::Black);
+            n = 3;
+        }
+        for &i in &idx[..n] {
+            let e = &mut self.corr_hist[i];
+            *e = (*e * (256 - w) + target * w) / 256;
+        }
     }
 
     fn quiet_score(&self, board: &Board, m: Move, ply: usize) -> i32 {
@@ -1679,17 +1781,21 @@ impl Searcher {
             }
         }
 
-        // static evaluation
+        // static evaluation (`raw_eval` is what the evaluation says and what the table keeps;
+        // `static_eval` has the correction history's adjustment on top)
+        let raw_eval;
         let static_eval;
         let mut eval_est;
         if in_check {
+            raw_eval = EVAL_NONE;
             static_eval = EVAL_NONE;
             eval_est = -INF;
         } else {
-            static_eval = match tt {
+            raw_eval = match tt {
                 Some(e) if e.eval != EVAL_NONE => e.eval,
                 _ => self.static_eval(board, ply),
             };
+            static_eval = self.corrected(board, raw_eval);
             eval_est = static_eval;
             if let Some(e) = tt {
                 let use_tt = match e.bound {
@@ -1702,7 +1808,7 @@ impl Searcher {
                     eval_est = tt_score;
                 }
             } else if excluded.is_none() {
-                self.tt.store(hash, None, 0, static_eval, -1, Bound::None);
+                self.tt.store(hash, None, 0, raw_eval, -1, Bound::None);
             }
         }
         // Mate threat: a boxed-in king facing mate in one is not pruned on its material lead
@@ -1745,7 +1851,7 @@ impl Searcher {
                 let ms = self.mate.get_or_insert_with(|| Box::new(crate::matesearch::probe_searcher()));
                 if let Some((_, n)) = ms.probe_mate(board, 14, budget as u64) {
                     let score = MATE - ply as i32 - (2 * n as i32 - 1);
-                    self.tt.store(hash, None, score_to_tt(score, ply), static_eval, MAX_PLY as i32, Bound::Exact);
+                    self.tt.store(hash, None, score_to_tt(score, ply), raw_eval, MAX_PLY as i32, Bound::Exact);
                     return score;
                 }
             }
@@ -2321,7 +2427,20 @@ impl Searcher {
             } else {
                 Bound::Upper
             };
-            self.tt.store(hash, best_move, score_to_tt(best_score, ply), static_eval, depth, bound);
+            self.tt.store(hash, best_move, score_to_tt(best_score, ply), raw_eval, depth, bound);
+            // correction history: where the search's verdict differs from the static one in a
+            // quiet position, positions with the same pawns are likely off the same way
+            if CORR_HIST.load(Ordering::Relaxed) > 0
+                && !deep()
+                && !in_check
+                && raw_eval != EVAL_NONE
+                && best_score.abs() < MATE_BOUND
+                && best_move.map_or(true, |m| !is_capture(board, m) && m.promotion.is_none())
+                && !(bound == Bound::Lower && best_score <= static_eval)
+                && !(bound == Bound::Upper && best_score >= static_eval)
+            {
+                self.update_correction(board, depth, best_score - static_eval);
+            }
         }
         best_score
     }
@@ -2375,15 +2494,18 @@ impl Searcher {
             }
         }
         let mut best_score;
+        let raw_eval;
         let static_eval;
         if in_check {
             best_score = -MATE + ply as i32;
+            raw_eval = EVAL_NONE;
             static_eval = EVAL_NONE;
         } else {
-            static_eval = match tt {
+            raw_eval = match tt {
                 Some(e) if e.eval != EVAL_NONE => e.eval,
                 _ => self.static_eval(board, ply),
             };
+            static_eval = self.corrected(board, raw_eval);
             best_score = static_eval;
             if let Some(e) = tt {
                 let s = score_from_tt(e.score, ply);
@@ -2521,7 +2643,7 @@ impl Searcher {
         }
 
         let bound = if best_score >= beta { Bound::Lower } else { Bound::Upper };
-        self.tt.store(hash, best_move, score_to_tt(best_score, ply), static_eval, 0, bound);
+        self.tt.store(hash, best_move, score_to_tt(best_score, ply), raw_eval, 0, bound);
         best_score
     }
 
@@ -2936,7 +3058,12 @@ fn search_position_inner(
 
     let max_depth = limits.depth.unwrap_or(MAX_PLY as i32 - 8).clamp(1, MAX_PLY as i32 - 8);
     let nodes = Arc::new(AtomicU64::new(0));
-    let sac = sac_params_for(board);
+    let in_game = !hist.is_empty();
+    let mut sac = sac_params_ex(board, hist.contains(&board.hash()));
+    if hist.is_empty() {
+        // a bare position (analysis, a test suite): no game to save from a draw
+        sac.contempt = 0;
+    }
 
     // Tal's look: big sacrifices against the king (a piece or more, with a real attack behind
     // them) are searched again on their own at the end, with part of the time. Inside the full
@@ -2965,6 +3092,15 @@ fn search_position_inner(
     }
 
     let mut s = Searcher::new(Arc::clone(&tt), Arc::clone(&stop), Arc::clone(&nodes), true);
+    if KEEP_HISTORY.load(Ordering::Relaxed) {
+        if let Some(l) = LEARNED.lock().unwrap().take() {
+            s.history = l.history;
+            s.cont_hist = l.cont_hist;
+            s.capt_hist = l.capt_hist;
+            s.counter = l.counter;
+            s.corr_hist = l.corr_hist;
+        }
+    }
     s.parent_stop = Some(Arc::clone(&gui_stop));
     s.sac = sac;
     if print_info && (sac.bonus != SACRIFICE_BONUS.load(Ordering::Relaxed) || sac.any) {
@@ -3696,6 +3832,94 @@ fn search_position_inner(
             }
         }
     }
+    // ---- the sacrifice a decided game still owes ----
+    // A forced mate in hand, or being mated, and no sacrifice yet in this game: the game is
+    // over either way, so it gets its sacrifice on the way out. Winning, any move that gives
+    // up two pawns' worth or more and still wins outright (+10 at the least) will do: the mate
+    // can wait a move. Being mated, one that does not bring the mate any closer.
+    if OWED_SAC.load(Ordering::Relaxed)
+        && in_game
+        && skill >= 20
+        && sac.bonus > 0
+        && BEAUTIFUL_MATES.load(Ordering::Relaxed)
+        && limits.hard.is_some()
+        && best_score.abs() >= MATE_BOUND
+        && s.node_limit.is_none()
+        && limits.depth.is_none()
+        && limits.mate.is_none()
+        && ROOT_FILTER.lock().unwrap().is_empty()
+        && GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
+        && best_move.map_or(false, |bm| see_ge(board, bm, -200))
+    {
+        let bm = best_move.unwrap();
+        let winning = best_score > 0;
+        let budget = limits.hard.map(|h| (h / 5).min(Duration::from_millis(1000))).unwrap_or(Duration::from_millis(300));
+        if budget >= Duration::from_millis(10) {
+            s.stop = Arc::new(AtomicBool::new(false));
+            s.hard_limit = Some(start.elapsed() + budget);
+            let mate_plies = MATE - best_score.abs();
+            let (target, d) = if winning { (1000, (done_depth - 4).clamp(6, 16)) } else { (best_score, (mate_plies + 1).clamp(2, 24)) };
+            s.root_depth = d;
+            let stm = board.side_to_move();
+            let mut owed: Option<(i32, Move)> = None;
+            for &m in &root_moves {
+                let piece = board.piece_on(m.from).unwrap();
+                if m == bm || piece == Piece::King || see_ge(board, m, -200) {
+                    continue;
+                }
+                let mut child = board.clone();
+                child.play_unchecked(m);
+                s.hashes.push(board.hash());
+                s.stack[0].mv = Some(m);
+                s.stack[0].cont = pc12(stm, piece) * 64 + m.to as usize;
+                let sc = -s.search(&child, d, -target, -target + 1, 1, false);
+                s.hashes.pop();
+                if s.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if sc >= target {
+                    // a sacrifice that has to be taken is one for sure: after every reply we
+                    // are a pawn and a half or more down on what we had (the rule the
+                    // sacrifice count goes by)
+                    let before = eval::material_balance(board, stm);
+                    let mut forced = true;
+                    child.generate_moves(|mvs| {
+                        for r in mvs {
+                            let mut g = child.clone();
+                            g.play_unchecked(r);
+                            if eval::material_balance(&g, stm) > before - 150 {
+                                forced = false;
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    // a mate put off for an offer that need not be taken: a few times a game
+                    // at most, or an opponent who never takes would never be mated
+                    if winning && !forced && OWED_OFFERS.load(Ordering::Relaxed) >= 3 {
+                        continue;
+                    }
+                    let beauty = forced as i32 * 10_000 - see(board, m) + if piece == Piece::Queen { 500 } else { 0 };
+                    if owed.map_or(true, |(b, _)| beauty > b) {
+                        owed = Some((beauty, m));
+                    }
+                }
+            }
+            if let Some((_, m)) = owed {
+                if print_info {
+                    out!(
+                        "info string no sacrifice yet this game: {} instead of {}",
+                        cozy_chess::util::display_uci_move(board, m),
+                        cozy_chess::util::display_uci_move(board, bm)
+                    );
+                }
+                best_move = Some(m);
+                if winning {
+                    OWED_OFFERS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
     // ---- swindle when worse ----
     // When AggroChess is clearly worse, it doesn't just play the objectively "least bad" move:
     // among moves that are nearly as good, it picks the one that sets the most traps, i.e. where
@@ -3732,6 +3956,10 @@ fn search_position_inner(
     LAST_SIDE.store(board.side_to_move() as i32, Ordering::Relaxed);
     LAST_SCORE.store(best_score, Ordering::Relaxed);
     LAST_OBJ.store(if best_score.abs() < MATE_BOUND { best_score - s.root_best_sb } else { best_score }, Ordering::Relaxed);
+    if KEEP_HISTORY.load(Ordering::Relaxed) {
+        let Searcher { history, cont_hist, capt_hist, counter, corr_hist, .. } = s;
+        *LEARNED.lock().unwrap() = Some(Learned { history, cont_hist, capt_hist, counter, corr_hist });
+    }
     (best_move, best_score)
 }
 
