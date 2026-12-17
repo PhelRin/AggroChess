@@ -69,8 +69,18 @@ pub fn uci_loop() {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut raw = Vec::new();
+    // Development runs: AGGRO_SET="x_name=value;x_other=value" sets development switches at
+    // start-up (with AGGRO_DEV), for match tools that cannot send them.
+    let mut preset: Vec<String> = match (std::env::var_os("AGGRO_DEV"), std::env::var("AGGRO_SET")) {
+        (Some(_), Ok(v)) => v
+            .split(';')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| format!("setoption name {} value {}", k.trim(), v.trim()))
+            .collect(),
+        _ => Vec::new(),
+    };
     loop {
-        let line = match queued.take() {
+        let line = match preset.pop().or_else(|| queued.take()) {
             Some(l) => l,
             None => {
                 raw.clear();
@@ -89,7 +99,7 @@ pub fn uci_loop() {
 
         match tokens[0] {
             "uci" => {
-                out!("id name AggroChess 4.7.0");
+                out!("id name AggroChess 5.0");
                 out!("id author Rinarto Gibson");
                 // Only a few knobs are exposed on purpose. Everything else (contempt, time
                 // safety margin) is fixed at tuned defaults. Hash keeps its default of 128 MB;
@@ -315,6 +325,55 @@ pub fn uci_loop() {
                                 search::EG_LMR.store(v, Ordering::Relaxed);
                             }
                         }
+                        "x_frozen" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::FROZEN_PIN.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_frozenmode" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::FROZEN_MODE.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_corr" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::CORR_HIST.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_keephist" => {
+                            search::KEEP_HISTORY.store(value.trim() == "true", Ordering::Relaxed);
+                        }
+                        "x_owedsac" => {
+                            search::OWED_SAC.store(value.trim() == "true", Ordering::Relaxed);
+                        }
+                        "x_nosaccontempt" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::NOSAC_CONTEMPT.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_nosacrepeat" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::NOSAC_REPEAT_CONTEMPT.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_corrpieces" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::CORR_PIECES.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_ghi" => {
+                            search::GHI.store(value.trim() == "true", Ordering::Relaxed);
+                        }
+                        "x_drawish" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::DRAWISH.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_drawnpm" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                search::DRAW_ESC_NPM.store(v, Ordering::Relaxed);
+                            }
+                        }
                         "x_drawesc" => {
                             if let Ok(v) = value.trim().parse::<i32>() {
                                 search::DRAW_ESCAPE.store(v, Ordering::Relaxed);
@@ -464,6 +523,7 @@ pub fn uci_loop() {
                 ponder = None;
                 search::LAST_SCORE.store(0, Ordering::Relaxed);
                     search::LAST_OBJ.store(0, Ordering::Relaxed);
+                search::OWED_OFFERS.store(0, Ordering::Relaxed);
                 prev_plies = 0;
                 board = Board::default();
                 history_hashes = vec![board.hash()];
@@ -524,6 +584,7 @@ pub fn uci_loop() {
                 if movers.len() < prev_plies || movers.len() < 2 {
                     search::LAST_SCORE.store(0, Ordering::Relaxed);
                     search::LAST_OBJ.store(0, Ordering::Relaxed);
+                    search::OWED_OFFERS.store(0, Ordering::Relaxed);
                 }
                 prev_plies = movers.len();
             }
@@ -618,9 +679,19 @@ pub fn uci_loop() {
                     if book.is_none() {
                         book = Some(Book::new(&book_path));
                     }
-                    if let Some(bm) = book.as_ref().and_then(|b| b.get_move(&board)) {
+                    // The book is left as soon as the game starts to repeat: a book line that
+                    // ends in a repetition (the Dragon's 14...Qg3 15.Bf2 Qf4+ 16.Be3 Qg3) was
+                    // followed move for move into a draw. From there the search decides.
+                    let seen = |h: u64| history_hashes[..history_hashes.len().saturating_sub(1)].contains(&h);
+                    let repeating = seen(board.hash());
+                    if let Some(bm) = book.as_ref().filter(|_| !repeating).and_then(|b| b.get_move(&board)) {
                         if let Ok(mv) = cozy_chess::util::parse_uci_move(&board, &bm) {
-                            if board.is_legal(mv) {
+                            let again = board.is_legal(mv) && {
+                                let mut after = board.clone();
+                                after.play_unchecked(mv);
+                                seen(after.hash())
+                            };
+                            if board.is_legal(mv) && !again {
                                 out!("info string book move");
                                 out!("bestmove {}", cozy_chess::util::display_uci_move(&board, mv));
                                 let _ = io::stdout().flush();
@@ -746,6 +817,7 @@ pub fn uci_loop() {
             "d" => {
                 out!("{}", board);
                 out!("stalemate box: {:?}", crate::eval::stalemate_box_scale(&board));
+                out!("frozen pin: white {:?} black {:?}", crate::eval::frozen_pin(&board, cozy_chess::Color::White), crate::eval::frozen_pin(&board, cozy_chess::Color::Black));
                 out!("eval (side to move): {} (nnue {}, personality {}, classical {})", crate::nnue::evaluate_fresh(&board) + crate::eval::personality(&board), crate::nnue::evaluate_fresh(&board), crate::eval::personality(&board), crate::eval::evaluate(&board));
             }
             _ => {}

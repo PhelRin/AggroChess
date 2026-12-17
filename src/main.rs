@@ -556,6 +556,99 @@ mod tests {
         assert!(!eval::is_sealed_fortress(&s));
     }
 
+    /// A timed search of `fen` as a position in a game (`hist`: the positions before it).
+    fn game_search(fen: &str, hist: &[u64], ms: u64) -> String {
+        let b: Board = fen.parse().unwrap();
+        let t = std::time::Duration::from_millis(ms);
+        let limits = search::Limits { soft: Some(t), hard: Some(t), ..Default::default() };
+        let (m, _) = search::search_position(&b, hist, limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
+        format!("{}", cozy_chess::util::display_uci_move(&b, m.unwrap()))
+    }
+
+    #[test]
+    fn a_won_game_without_a_sacrifice_gets_one_before_the_mate() {
+        let _g = crate::eval::test_lock();
+        use std::sync::atomic::Ordering;
+        let fen = "6k1/pR6/8/8/8/8/4Q1K1/R7 w - - 1 41";
+        let before: Board = "7k/pR6/8/8/8/8/4Q1K1/R7 b - - 0 40".parse().unwrap();
+        search::OWED_OFFERS.store(0, Ordering::Relaxed);
+        search::LAST_SCORE.store(0, Ordering::Relaxed);
+        search::LAST_OBJ.store(0, Ordering::Relaxed);
+        // no sacrifice yet this game: Qe8# can wait a move, a rook is given first
+        search::GAME_SACS[0].store(0, Ordering::Relaxed);
+        let m = game_search(fen, &[before.hash()], 300);
+        assert_ne!(m, "e2e8", "the mate should wait for a sacrifice");
+        let b: Board = fen.parse().unwrap();
+        let mv = cozy_chess::util::parse_uci_move(&b, &m).unwrap();
+        assert!(!search::see_ge(&b, mv, -200), "{} gives nothing", m);
+        // the offer can be declined: after three of them it just mates
+        search::OWED_OFFERS.store(3, Ordering::Relaxed);
+        assert_eq!(game_search(fen, &[before.hash()], 300), "e2e8");
+        // with a sacrifice already made, it mates at once
+        search::OWED_OFFERS.store(0, Ordering::Relaxed);
+        search::GAME_SACS[0].store(1, Ordering::Relaxed);
+        assert_eq!(game_search(fen, &[before.hash()], 300), "e2e8");
+        // and a bare position (analysis, no game) is simply solved
+        search::GAME_SACS[0].store(0, Ordering::Relaxed);
+        assert_eq!(game_search(fen, &[], 300), "e2e8");
+        search::OWED_OFFERS.store(0, Ordering::Relaxed);
+        search::LAST_SCORE.store(0, Ordering::Relaxed);
+        search::LAST_OBJ.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_draw_costs_more_until_the_first_sacrifice() {
+        let _g = crate::eval::test_lock();
+        use std::sync::atomic::Ordering;
+        let b: Board = "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP1B1PPP/R2QKB1R w KQ - 0 8".parse().unwrap();
+        search::GAME_SACS[0].store(0, Ordering::Relaxed);
+        let fresh = search::sac_params_ex(&b, false);
+        let again = search::sac_params_ex(&b, true);
+        assert!(fresh.contempt > 0 && again.contempt > fresh.contempt, "{:?} {:?}", fresh, again);
+        // playing on is all it does: the appetite for a sacrifice is the same
+        assert_eq!(fresh.bonus, again.bonus);
+        search::GAME_SACS[0].store(1, Ordering::Relaxed);
+        assert_eq!(search::sac_params_ex(&b, true).contempt, 0);
+        search::GAME_SACS[0].store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_side_tied_hand_and_foot_is_recognised() {
+        let _g = crate::eval::test_lock();
+        use cozy_chess::{Color, Piece};
+        let pin = |fen: &str, c: Color| eval::frozen_pin(&fen.parse::<Board>().unwrap(), c);
+        // Smyslov's study after 1.f6 Bxh3 2.c7 c3 3.Rd8 Bf5: the rook is pinned by a rook that
+        // the pawn on c7 guards (Rxd8 cxd8=Q+), the king cannot leave it, the bishop must
+        // watch c8
+        assert_eq!(pin("3Rrk2/2P2p2/p4P2/2p2b2/8/2p5/P7/2K5 w - - 0 4", Color::Black), Some((Piece::Rook, true)));
+        assert_eq!(pin("3Rrk2/2P2p2/p4P2/2p2b2/8/2p5/P7/2K5 w - - 0 4", Color::White), None);
+        // ...and with king and rook one file on
+        assert_eq!(pin("3R1rk1/2P2p2/p4P2/2p5/2p5/7b/P7/2K5 w - - 3 4", Color::Black), Some((Piece::Rook, true)));
+        // the same with the colours turned round
+        assert_eq!(pin("2k5/p7/2P5/8/2P2B2/P4p2/2p2P2/3rRK2 b - - 0 4", Color::White), Some((Piece::Rook, true)));
+        // the bishop no longer watches the queening square: it is free, so only a tied pin
+        assert_eq!(pin("3Rrk2/2P2p2/p4P2/2p5/8/1bp5/P7/2K5 w - - 0 4", Color::Black), Some((Piece::Rook, false)));
+        // without the pawn on f7 the king steps there and holds the rook: no bind at all
+        assert_eq!(pin("3Rrk2/2P5/p4P2/2p2b2/8/2p5/P7/2K5 w - - 0 4", Color::Black), None);
+        // without the pawn on f6 it has e7
+        assert_eq!(pin("3Rrk2/2P2p2/p7/2p2b2/8/2p5/P7/2K5 w - - 0 4", Color::Black), None);
+        // without the pawn on c7 the rook simply takes
+        assert_eq!(pin("3Rrk2/5p2/p4P2/2p2b2/8/2p5/P7/2K5 w - - 0 4", Color::Black), None);
+        // a back-rank pin behind pawns that can still move is tied for now, not for good...
+        assert_eq!(pin("R4bk1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1", Color::Black), Some((Piece::Bishop, false)));
+        // ...and with luft the king just steps up
+        assert_eq!(pin("R4bk1/5p1p/6p1/8/8/8/5PPP/6K1 b - - 0 1", Color::Black), None);
+        // a pinned piece its king can walk round is no bind
+        assert_eq!(pin("4k3/4n3/8/8/8/8/8/4R1K1 b - - 0 1", Color::Black), None);
+        // queens on the board: not looked at
+        assert_eq!(pin("3Rrk2/2P2p2/p4P2/2p2b2/8/2p5/P7/2K3q1 w - - 0 4", Color::Black), None);
+        // the correction is the pinned piece, from the side to move's point of view
+        let b: Board = "3Rrk2/2P2p2/p4P2/2p2b2/8/2p5/P7/2K5 w - - 0 4".parse().unwrap();
+        assert_eq!(eval::frozen_pin_adj(&b, 100), 500);
+        let b: Board = "3Rrk2/2P2p2/p4P2/2p2b2/8/2p5/P7/3K4 b - - 1 4".parse().unwrap();
+        assert_eq!(eval::frozen_pin_adj(&b, 100), -500);
+    }
+
     #[test]
     fn plaskett_tal_move_is_found_in_trouble() {
         let _g = crate::eval::test_lock();

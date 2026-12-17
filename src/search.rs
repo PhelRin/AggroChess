@@ -256,7 +256,21 @@ pub fn clear_global_tt() {
             tt.clear();
         }
     }
+    *LEARNED.lock().unwrap() = None;
 }
+
+/// What one search has learned about which moves work (the history tables) is the next
+/// search's to start from: two plies on, most of it still holds. Cleared with the hash table
+/// (a new game).
+pub static KEEP_HISTORY: AtomicBool = AtomicBool::new(true);
+struct Learned {
+    history: Box<[[[i32; 64]; 64]; 2]>,
+    cont_hist: Vec<i16>,
+    capt_hist: Box<[[[i32; 6]; 64]; 12]>,
+    counter: Box<[[Option<Move>; 64]; 12]>,
+    corr_hist: Vec<i32>,
+}
+static LEARNED: std::sync::Mutex<Option<Learned>> = std::sync::Mutex::new(None);
 
 #[inline]
 fn score_to_tt(score: i32, ply: usize) -> i32 {
@@ -643,6 +657,8 @@ pub struct SacParams {
     pub chain: i32,
     /// winning with no sacrifice yet: any sacrifice that keeps the game won gets the full bonus
     pub win: bool,
+    /// extra contempt for a draw (on top of CONTEMPT) while the game has had no sacrifice
+    pub contempt: i32,
 }
 
 impl SacParams {
@@ -654,6 +670,7 @@ impl SacParams {
             any: false,
             chain: chain_bonus(),
             win: false,
+            contempt: 0,
         }
     }
 }
@@ -735,11 +752,31 @@ fn chain_bonus() -> i32 {
     if c < 0 { SACRIFICE_BONUS.load(Ordering::Relaxed) } else { c }
 }
 
+/// A game must not end before its sacrifice. Until AggroChess has made one, a draw is worth
+/// this much less to it (centipawns on top of CONTEMPT), and when the position on the board
+/// has been there before (one more time and the game is over) NOSAC_REPEAT_CONTEMPT less.
+/// It plays on; it does not throw a piece to do so (the appetite stays as it is). 0 = off.
+pub static NOSAC_CONTEMPT: AtomicI32 = AtomicI32::new(25);
+pub static NOSAC_REPEAT_CONTEMPT: AtomicI32 = AtomicI32::new(100);
+/// ...and a game that is won (a forced mate) or lost (being mated) without one gets it on the
+/// way out: see `owed_sacrifice`.
+pub static OWED_SAC: AtomicBool = AtomicBool::new(true);
+/// How often this game a mate has been put off for a sacrifice (reset with a new game).
+pub static OWED_OFFERS: AtomicI32 = AtomicI32::new(0);
+
 /// Sacrifice settings for a search from `board` (AggroChess to move).
 pub fn sac_params_for(board: &Board) -> SacParams {
+    sac_params_ex(board, false)
+}
+
+/// `repeated`: the position has already been on the board in this game.
+pub fn sac_params_ex(board: &Board, repeated: bool) -> SacParams {
     let mut p = SacParams::base();
     if p.bonus <= 0 || !SAC_PRESSURE.load(Ordering::Relaxed) {
         return p;
+    }
+    if GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0 {
+        p.contempt = if repeated { NOSAC_REPEAT_CONTEMPT.load(Ordering::Relaxed) } else { NOSAC_CONTEMPT.load(Ordering::Relaxed) }.max(0);
     }
     let (last_score, last_obj) = last_scores(board.side_to_move());
     if GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) > 0 {
@@ -890,12 +927,14 @@ pub static DBG_ROOT: AtomicBool = AtomicBool::new(false);
 pub static NULL_VERIFY_DEPTH: AtomicI32 = AtomicI32::new(8);
 /// Recognise stalemate fortresses (boxed-in king, frozen pawns, one piece left).
 pub static STALEMATE_BOX: AtomicBool = AtomicBool::new(true);
+/// Let the evaluation fade towards a draw as the fifty-move count grows (deep searches).
+pub static RULE50_FADE: AtomicBool = AtomicBool::new(true);
 /// Rescue look: in a lost endgame (quick score at or below -RESCUE_BELOW), RESCUE_PCT of the
 /// time goes to searching up to RESCUE_MAX material-returning moves on their own.
 pub static RESCUE: AtomicBool = AtomicBool::new(true);
 pub static RESCUE_BELOW: AtomicI32 = AtomicI32::new(100);
 pub static RESCUE_PCT: AtomicI32 = AtomicI32::new(85);
-pub static RESCUE_MAX: AtomicI32 = AtomicI32::new(5);
+pub static RESCUE_MAX: AtomicI32 = AtomicI32::new(4);
 /// Rescue look, first a short look at every giveaway (this share of the look's time, %), and
 /// the ones more than RESCUE_DROP below the main move are dropped.
 pub static RESCUE_QUICK_PCT: AtomicI32 = AtomicI32::new(0);
@@ -925,6 +964,11 @@ pub static ROOT_RESEARCH_MAX: AtomicI32 = AtomicI32::new(3);
 pub static ROOT_FULL_BELOW: AtomicI32 = AtomicI32::new(100_000);
 /// Endgame bishops that cannot move at all are worth this much less (centipawns, 0 = off).
 pub static DEAD_BISHOP: AtomicI32 = AtomicI32::new(200);
+/// A piece pinned for good (see `eval::frozen_pin`) counts this many percent less. 0 = off.
+pub static FROZEN_PIN: AtomicI32 = AtomicI32::new(100);
+/// What the search does about a pin for good (bits): 1 the pinned side does not pass, 2 the
+/// side holding the pin has no move pruned or reduced, 4 no reverse futility for the pinned side.
+pub static FROZEN_MODE: AtomicI32 = AtomicI32::new(7);
 /// Minor-piece endgames (at most one minor per side, no rooks or queens): the net saw few of
 /// them and misjudges passed pawns against a lone bishop, so the classical evaluation (which
 /// knows about passers, their king support and the square rule) is mixed in.
@@ -972,6 +1016,24 @@ pub static QUIET_TRIES: AtomicI32 = AtomicI32::new(3);
 /// Tal mode (mate-threat extensions) inside Tal's look.
 pub static LOOK_TAL: AtomicBool = AtomicBool::new(false);
 pub static DRAW_ESCAPE: AtomicI32 = AtomicI32::new(2);
+/// A best score this close to the draw score counts as a draw for the draw escapes (the
+/// fifty-move fade and repetitions a few plies apart make a draw score drift; 0 = exactly).
+pub static DRAWISH: AtomicI32 = AtomicI32::new(0);
+/// Correction history: percent of the learned correction that is applied (0 = off). Not in a
+/// long think: the studies are solved by searches that were tuned without it, and three of
+/// them (Plaskett's 1.Nf6+, Shirov's 47...Bh3, Amann's 1.Qd8) were lost with it on there.
+pub static CORR_HIST: AtomicI32 = AtomicI32::new(100);
+/// ...and of the corrections learned by each side's pieces (0 = off).
+pub static CORR_PIECES: AtomicI32 = AtomicI32::new(0);
+/// The largest difference one search result may teach it (centipawns).
+const CORR_LIMIT: i32 = 256;
+/// Entries of one correction table (pawns; White's pieces; Black's pieces), two a key (side to move).
+const CORR_SIZE: usize = 2 * 16384;
+/// Values that hang on a repetition with a position above the node are not kept in the table.
+pub static GHI: AtomicBool = AtomicBool::new(false);
+/// The draw escape below the root applies in endgames with at most this much non-pawn
+/// material a side (centipawns).
+pub static DRAW_ESC_NPM: AtomicI32 = AtomicI32::new(500);
 
 fn minor_ending(board: &Board) -> bool {
     if !(board.pieces(Piece::Rook) | board.pieces(Piece::Queen)).is_empty() {
@@ -1017,6 +1079,17 @@ pub static NET_ALWAYS: AtomicBool = AtomicBool::new(true);
 pub static DEEP: AtomicBool = AtomicBool::new(false);
 /// Thinking time per move (ms of the hard limit) from which deep mode is on.
 pub static DEEP_MIN_MS: AtomicI32 = AtomicI32::new(4000);
+
+/// Debug: AGGRO_TRACE="e2e4 e7e5 ..." prints what the search does at the node this line leads
+/// to (from root depth AGGRO_TRACE_D on).
+fn trace_line() -> &'static [String] {
+    static T: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::env::var("AGGRO_TRACE").map(|v| v.split_whitespace().map(|x| x.to_string()).collect()).unwrap_or_default())
+}
+fn trace_depth() -> i32 {
+    static D: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var("AGGRO_TRACE_D").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
 
 #[inline]
 fn deep() -> bool {
@@ -1172,6 +1245,9 @@ pub struct Searcher {
     root_sac: bool,
     /// sacrifice bonus included in the root's best score (so the objective score is known)
     root_best_sb: i32,
+    /// The best root move of the iteration in progress and its score, once one has raised
+    /// alpha: an iteration cut off by the clock still knows the move that beat the old one.
+    root_partial: Option<(Move, i32)>,
     /// root moves to search (empty = all), for Tal's look
     root_only: Vec<Move>,
     /// null-move verification: no null move for `nmp_color` before this ply
@@ -1179,6 +1255,16 @@ pub struct Searcher {
     nmp_color: Color,
     /// How often this search has cleared the table for a second look (see `aspiration`).
     second_looks: u32,
+    /// Repetition bookkeeping: the lowest ply of a position on the current path that a draw by
+    /// repetition found below the node being searched went back to (usize::MAX: none). A value
+    /// that hangs on such a position above the node is only true on this path.
+    rep_taint: usize,
+    /// number of positions before the root in `hashes`
+    hist_base: usize,
+    trace_ply: Option<usize>,
+    /// Correction history: by pawn structure and side to move, how far the search's verdict
+    /// was from the static evaluation (in 1/256 centipawn).
+    corr_hist: Vec<i32>,
 }
 
 #[inline]
@@ -1226,11 +1312,16 @@ impl Searcher {
             nmp_min_ply: 0,
             nmp_color: Color::White,
             second_looks: 0,
+            rep_taint: usize::MAX,
+            hist_base: 0,
+            trace_ply: None,
+            corr_hist: vec![0; 3 * CORR_SIZE],
             mate: None,
             mate_probed: std::collections::HashMap::new(),
             mate_base: 0,
             root_sac: false,
             root_best_sb: 0,
+            root_partial: None,
         }
     }
 
@@ -1298,9 +1389,12 @@ impl Searcher {
             }
             if STALEMATE_BOX.load(Ordering::Relaxed) && deep() {
                 if let Some((weak, f)) = eval::stalemate_box_scale(board) {
-                    // only what the boxed side is behind is scaled down (the whole verdict:
-                    // the boxed king's "danger" is exactly what keeps it safe)
-                    let v = nn + eval::personality(board);
+                    // only what the boxed side is behind is scaled down. The personality layer
+                    // is left out: it counts the boxed king's "danger" (no flight squares,
+                    // enemy men close by), and that is exactly what keeps it safe. With it in,
+                    // the walled-in king looked lost whenever the enemy king came near, and
+                    // searches swung between a draw and a loss from one depth to the next.
+                    let v = nn;
                     if (weak == board.side_to_move()) == (v < 0) {
                         return (v * f / 64).clamp(-(MATE_BOUND - 2000), MATE_BOUND - 2000);
                     }
@@ -1314,6 +1408,18 @@ impl Searcher {
             let mix = EG_BLEND.load(Ordering::Relaxed);
             if mix > 0 && minor_ending(board) {
                 v = (v * (100 - mix) + eval::evaluate(board) * mix) / 100;
+            }
+            let frozen = FROZEN_PIN.load(Ordering::Relaxed);
+            if frozen > 0 && deep() {
+                v += eval::frozen_pin_adj(board, frozen);
+            }
+            // No progress for many moves means a fortress or a shuffle: the evaluation fades
+            // towards a draw as the fifty-move count grows (deep searches only)
+            if RULE50_FADE.load(Ordering::Relaxed) && deep() {
+                let hm = board.halfmove_clock() as i32;
+                if hm > 8 {
+                    v = v * (200 - hm.min(100)) / 192;
+                }
             }
             // a static evaluation must never look like a mate score
             v.clamp(-(MATE_BOUND - 2000), MATE_BOUND - 2000)
@@ -1359,7 +1465,7 @@ impl Searcher {
 
     #[inline]
     fn draw_score(&self, board: &Board) -> i32 {
-        let c = CONTEMPT.load(Ordering::Relaxed);
+        let c = CONTEMPT.load(Ordering::Relaxed) + self.sac.contempt;
         if board.side_to_move() == self.root_color {
             -c
         } else {
@@ -1367,23 +1473,77 @@ impl Searcher {
         }
     }
 
-    fn is_repetition(&self, board: &Board) -> bool {
+    /// A repetition of an earlier position: `Some(ply)` of that position on the current path
+    /// (`usize::MAX` for a position of the game before the root, which is the same on every
+    /// path of this search).
+    fn repetition_ply(&self, board: &Board) -> Option<usize> {
         let h = board.hash();
         let n = self.hashes.len();
         let limit = (board.halfmove_clock() as usize).min(n);
         let mut i = 2;
         while i <= limit {
             if self.hashes[n - i] == h {
-                return true;
+                return Some(if n - i >= self.hist_base { n - i - self.hist_base } else { usize::MAX });
             }
             i += 2;
         }
-        false
+        None
     }
 
     #[inline]
     fn cont_index(prev: usize, cur: usize) -> usize {
         prev * 768 + cur
+    }
+
+    #[inline]
+    fn corr_index(board: &Board) -> usize {
+        let wp = board.colored_pieces(Color::White, Piece::Pawn).0;
+        let bp = board.colored_pieces(Color::Black, Piece::Pawn).0;
+        let k = wp.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ bp.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        ((k >> 50) as usize) * 2 + board.side_to_move() as usize
+    }
+
+    /// The pieces (not pawns) of one colour, for the second and third correction tables.
+    #[inline]
+    fn corr_piece_index(board: &Board, c: Color) -> usize {
+        let own = board.colors(c).0;
+        let k = (board.pieces(Piece::Knight).0 & own).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (board.pieces(Piece::Bishop).0 & own).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ (board.pieces(Piece::Rook).0 & own).wrapping_mul(0x1656_67B1_9E37_79F9)
+            ^ (board.pieces(Piece::Queen).0 & own).wrapping_mul(0x27D4_EB2F_1656_67C5)
+            ^ (board.pieces(Piece::King).0 & own).wrapping_mul(0x8546_1D5F_4B2C_9A3B);
+        CORR_SIZE * (1 + c as usize) + ((k >> 50) as usize) * 2 + board.side_to_move() as usize
+    }
+
+    /// The static evaluation with the correction history's adjustment.
+    #[inline]
+    fn corrected(&self, board: &Board, raw: i32) -> i32 {
+        let w = CORR_HIST.load(Ordering::Relaxed);
+        if w <= 0 || raw == EVAL_NONE || deep() {
+            return raw;
+        }
+        let mut c = self.corr_hist[Self::corr_index(board)] * w;
+        let w2 = CORR_PIECES.load(Ordering::Relaxed);
+        if w2 > 0 {
+            c += (self.corr_hist[Self::corr_piece_index(board, Color::White)] + self.corr_hist[Self::corr_piece_index(board, Color::Black)]) * w2;
+        }
+        (raw + c / (256 * 100)).clamp(-(MATE_BOUND - 2000), MATE_BOUND - 2000)
+    }
+
+    fn update_correction(&mut self, board: &Board, depth: i32, diff: i32) {
+        let w = (depth + 1).min(16);
+        let target = diff.clamp(-CORR_LIMIT, CORR_LIMIT) * 256;
+        let mut idx = [Self::corr_index(board), 0, 0];
+        let mut n = 1;
+        if CORR_PIECES.load(Ordering::Relaxed) > 0 {
+            idx[1] = Self::corr_piece_index(board, Color::White);
+            idx[2] = Self::corr_piece_index(board, Color::Black);
+            n = 3;
+        }
+        for &i in &idx[..n] {
+            let e = &mut self.corr_hist[i];
+            *e = (*e * (256 - w) + target * w) / 256;
+        }
     }
 
     fn quiet_score(&self, board: &Board, m: Move, ply: usize) -> i32 {
@@ -1526,7 +1686,36 @@ impl Searcher {
         self.pv_len[ply] = next_len.min(MAX_PLY);
     }
 
-    pub fn search(&mut self, board: &Board, mut depth: i32, mut alpha: i32, mut beta: i32, ply: usize, cut_node: bool) -> i32 {
+    pub fn search(&mut self, board: &Board, depth: i32, alpha: i32, beta: i32, ply: usize, cut_node: bool) -> i32 {
+        if ply == 0 {
+            self.hist_base = self.hashes.len();
+        }
+        let outer = self.rep_taint;
+        self.rep_taint = usize::MAX;
+        let tr = trace_line();
+        let on = !tr.is_empty()
+            && ply == tr.len()
+            && self.root_depth >= trace_depth()
+            && (0..ply).all(|i| self.stack[i].mv.map_or(tr[i] == "null", |m| format!("{}", m) == tr[i]));
+        let outer_trace = self.trace_ply;
+        self.trace_ply = if on { Some(ply) } else { None };
+        if on {
+            eprintln!("trace  eval {} in_check {} {}", self.static_eval(board, ply), !board.checkers().is_empty(), board);
+            eprintln!("trace> rd {} depth {} window [{}, {}] cut {} tt {:?}", self.root_depth, depth, alpha, beta, cut_node, self.tt.probe(board.hash()));
+        }
+        let r = self.search_inner(board, depth, alpha, beta, ply, cut_node);
+        if on {
+            eprintln!("trace< rd {} depth {} window [{}, {}] -> {} taint {}", self.root_depth, depth, alpha, beta, r, self.rep_taint as i64);
+        }
+        self.trace_ply = outer_trace;
+        // what this node's value hangs on above it is passed up; a cycle that closes at this
+        // node or below it is this position's own business
+        let t = self.rep_taint;
+        self.rep_taint = outer.min(if t < ply { t } else { usize::MAX });
+        r
+    }
+
+    fn search_inner(&mut self, board: &Board, mut depth: i32, mut alpha: i32, mut beta: i32, ply: usize, cut_node: bool) -> i32 {
         let pv_node = beta - alpha > 1;
         let root = ply == 0;
         self.pv_len[ply] = ply;
@@ -1552,7 +1741,10 @@ impl Searcher {
             if self.stop.load(Ordering::Relaxed) {
                 return 0;
             }
-            if self.is_repetition(board) {
+            if let Some(at) = self.repetition_ply(board) {
+                if GHI.load(Ordering::Relaxed) {
+                    self.rep_taint = self.rep_taint.min(at);
+                }
                 return self.draw_score(board);
             }
             if board.halfmove_clock() >= 100 || eval::is_insufficient_material(board) {
@@ -1589,17 +1781,21 @@ impl Searcher {
             }
         }
 
-        // static evaluation
+        // static evaluation (`raw_eval` is what the evaluation says and what the table keeps;
+        // `static_eval` has the correction history's adjustment on top)
+        let raw_eval;
         let static_eval;
         let mut eval_est;
         if in_check {
+            raw_eval = EVAL_NONE;
             static_eval = EVAL_NONE;
             eval_est = -INF;
         } else {
-            static_eval = match tt {
+            raw_eval = match tt {
                 Some(e) if e.eval != EVAL_NONE => e.eval,
                 _ => self.static_eval(board, ply),
             };
+            static_eval = self.corrected(board, raw_eval);
             eval_est = static_eval;
             if let Some(e) = tt {
                 let use_tt = match e.bound {
@@ -1612,7 +1808,7 @@ impl Searcher {
                     eval_est = tt_score;
                 }
             } else if excluded.is_none() {
-                self.tt.store(hash, None, 0, static_eval, -1, Bound::None);
+                self.tt.store(hash, None, 0, raw_eval, -1, Bound::None);
             }
         }
         // Mate threat: a boxed-in king facing mate in one is not pruned on its material lead
@@ -1655,7 +1851,7 @@ impl Searcher {
                 let ms = self.mate.get_or_insert_with(|| Box::new(crate::matesearch::probe_searcher()));
                 if let Some((_, n)) = ms.probe_mate(board, 14, budget as u64) {
                     let score = MATE - ply as i32 - (2 * n as i32 - 1);
-                    self.tt.store(hash, None, score_to_tt(score, ply), static_eval, MAX_PLY as i32, Bound::Exact);
+                    self.tt.store(hash, None, score_to_tt(score, ply), raw_eval, MAX_PLY as i32, Bound::Exact);
                     return score;
                 }
             }
@@ -1676,10 +1872,20 @@ impl Searcher {
         // to find the one square that holds, so none of its moves are pruned or reduced, and
         // it never passes.
         let boxed = deep() && STALEMATE_BOX.load(Ordering::Relaxed) && !in_check && eval::stalemate_boxed(board, stm);
+        // A pin for good (see `eval::frozen_pin`): the pinned side has little it can do, so a
+        // pass tells nothing about its position (zugzwang decides these), and the side holding
+        // the pin wins by quiet moves alone, so none of them are pruned or reduced away.
+        let fmode = FROZEN_MODE.load(Ordering::Relaxed);
+        let (frozen_stm, frozen_them) = if deep() && fmode != 0 && board.pieces(Piece::Queen).is_empty() {
+            (eval::frozen_pin(board, stm).is_some(), eval::frozen_pin(board, !stm).is_some())
+        } else {
+            (false, false)
+        };
+        let binder = frozen_them && fmode & 2 != 0;
 
         if !pv_node && !in_check && excluded.is_none() && !threatened {
             // reverse futility pruning
-            if !noprune(1) && depth <= 8 && eval_est.abs() < MATE_BOUND && eval_est - (80 * depth - 60 * improving as i32) >= beta {
+            if !noprune(1) && !(frozen_stm && fmode & 4 != 0) && depth <= 8 && eval_est.abs() < MATE_BOUND && eval_est - (80 * depth - 60 * improving as i32) >= beta {
                 return eval_est;
             }
             // razoring
@@ -1701,6 +1907,7 @@ impl Searcher {
                 && beta.abs() < MATE_BOUND
                 && !(self.tal_mode() && king_trapped(board, stm))
                 && !boxed
+                && !(frozen_stm && fmode & 1 != 0)
                 && !(deep() && ZUGZWANG_GUARD.load(Ordering::Relaxed) && lone_piece(board, stm))
                 && (ply >= self.nmp_min_ply || stm != self.nmp_color)
             {
@@ -1765,7 +1972,13 @@ impl Searcher {
         let lmp_limit = (3 + depth * depth) / if improving { 1 } else { 2 };
         // Sacrifice appetite: full at the root, 60% on the engine's next move, so it also
         // steers towards positions where a sacrifice will be available.
-        let sac_bonus = if root {
+        // A boxed side offers nothing: its one piece cannot be taken (taking it is stalemate),
+        // so a move that "hangs" it next to the enemy king is no sacrifice. Rewarding those
+        // moves made a lost-looking shuffle look like an attack, and those values were kept in
+        // the hash table and came back elsewhere in the tree.
+        let sac_bonus = if boxed {
+            0
+        } else if root {
             self.sac.bonus
         } else if ply == 2 && stm == self.root_color {
             if self.root_sac { self.sac.bonus.max(self.sac.chain) } else { self.sac.bonus }
@@ -1789,13 +2002,15 @@ impl Searcher {
         let mut sac_researches = 0;
         let mut draw_researches = 0;
         let draw_here = self.draw_score(board);
+        let dm = DRAWISH.load(Ordering::Relaxed);
+        let drawish = |b: i32| if dm == 0 { b == draw_here } else { b > -INF && (b - draw_here).abs() <= dm };
         // only in endgames, where "no progress" is the danger (in the middlegame a draw on
         // the board is a perpetual, and the other moves are searched well enough)
         let draw_escape = if pv_node
             && depth >= 10
             && board.pieces(Piece::Queen).is_empty()
-            && eval::non_pawn_material(board, Color::White) <= 500
-            && eval::non_pawn_material(board, Color::Black) <= 500
+            && eval::non_pawn_material(board, Color::White) <= DRAW_ESC_NPM.load(Ordering::Relaxed)
+            && eval::non_pawn_material(board, Color::Black) <= DRAW_ESC_NPM.load(Ordering::Relaxed)
         {
             if deep() { DRAW_ESCAPE.load(Ordering::Relaxed) } else { 0 }
         } else if root && depth >= 10 && deep() {
@@ -1875,7 +2090,7 @@ impl Searcher {
             let hist = if quiet { self.quiet_score(board, m, ply) } else { 0 };
 
             // ---- pruning at shallow depth ----
-            if !noprune(8) && !root && best_score > -MATE_BOUND && has_pieces && !boxed && !disagree {
+            if !noprune(8) && !root && best_score > -MATE_BOUND && has_pieces && !boxed && !binder && !disagree {
                 let lmr_d = (depth - 1 - self.lmr[depth.min(63) as usize][move_count.min(63)]).max(0);
                 if quiet && !gives_check {
                     let lmp = move_count as i32 > lmp_limit && !attacks_zone;
@@ -2041,8 +2256,8 @@ impl Searcher {
                 && deep()
                 && depth >= 10
                 && ROOT_DRAW_ESCAPE.load(Ordering::Relaxed) > 0
-                && (best_score == draw_here || (best_score > -INF && best_score <= -ROOT_FULL_BELOW.load(Ordering::Relaxed)));
-            if !noprune(16) && depth >= 3 && move_count > 1 + root as usize && (quiet || !see_ge(board, m, 0)) && !full_sac && !no_draw_lmr && !boxed && !disagree {
+                && (drawish(best_score) || (best_score > -INF && best_score <= -ROOT_FULL_BELOW.load(Ordering::Relaxed)));
+            if !noprune(16) && depth >= 3 && move_count > 1 + root as usize && (quiet || !see_ge(board, m, 0)) && !full_sac && !no_draw_lmr && !boxed && !binder && !disagree {
                 let mut r = self.lmr[depth.min(63) as usize][move_count.min(63)];
                 if !improving {
                     r += 1;
@@ -2115,7 +2330,7 @@ impl Searcher {
                 && depth >= 10
                 && draw_researches < draw_escape
                 && stm == self.root_color
-                && best_score == draw_here
+                && drawish(best_score)
                 && score > best_score - if root { 1000 } else { 300 }
                 && !self.stop.load(Ordering::Relaxed)
             {
@@ -2139,14 +2354,22 @@ impl Searcher {
             }
             if root && DBG_ROOT.load(Ordering::Relaxed) {
                 eprintln!("dbgroot d{} {} score {} window [{}, {}] best {} nodes {}", depth, m, score, alpha, beta, best_score, self.nodes);
+                if std::env::var("AGGRO_DBGPV").map_or(false, |v| v == format!("{}", m)) {
+                    let pv: Vec<String> = (1..self.pv_len[1]).filter_map(|i| self.pv[1][i]).map(|x| format!("{}", x)).collect();
+                    eprintln!("dbgpv {}", pv.join(" "));
+                }
             }
 
+            if self.trace_ply == Some(ply) {
+                eprintln!("trace    {} -> {} (alpha {} best {}) nodes {}", m, score, alpha, best_score, self.nodes);
+            }
             if score > best_score {
                 best_score = score;
                 if score > alpha {
                     best_move = Some(m);
                     if root {
                         self.root_best_sb = sb_added;
+                        self.root_partial = Some((m, score));
                     }
                     if pv_node {
                         self.update_pv(ply, m);
@@ -2192,7 +2415,11 @@ impl Searcher {
             }
         }
 
-        if excluded.is_none() {
+        // A value that hangs on a repetition with a position above this node is true on this
+        // path only, so it is not kept: kept, a draw found by shuffling back to an earlier
+        // position is handed to every other path that reaches this position, at whatever depth
+        // the shuffle was "searched" to, and progress that needs real depth is never looked for.
+        if excluded.is_none() && self.rep_taint >= ply {
             let bound = if best_score >= beta {
                 Bound::Lower
             } else if pv_node && best_score > orig_alpha {
@@ -2200,7 +2427,20 @@ impl Searcher {
             } else {
                 Bound::Upper
             };
-            self.tt.store(hash, best_move, score_to_tt(best_score, ply), static_eval, depth, bound);
+            self.tt.store(hash, best_move, score_to_tt(best_score, ply), raw_eval, depth, bound);
+            // correction history: where the search's verdict differs from the static one in a
+            // quiet position, positions with the same pawns are likely off the same way
+            if CORR_HIST.load(Ordering::Relaxed) > 0
+                && !deep()
+                && !in_check
+                && raw_eval != EVAL_NONE
+                && best_score.abs() < MATE_BOUND
+                && best_move.map_or(true, |m| !is_capture(board, m) && m.promotion.is_none())
+                && !(bound == Bound::Lower && best_score <= static_eval)
+                && !(bound == Bound::Upper && best_score >= static_eval)
+            {
+                self.update_correction(board, depth, best_score - static_eval);
+            }
         }
         best_score
     }
@@ -2254,15 +2494,18 @@ impl Searcher {
             }
         }
         let mut best_score;
+        let raw_eval;
         let static_eval;
         if in_check {
             best_score = -MATE + ply as i32;
+            raw_eval = EVAL_NONE;
             static_eval = EVAL_NONE;
         } else {
-            static_eval = match tt {
+            raw_eval = match tt {
                 Some(e) if e.eval != EVAL_NONE => e.eval,
                 _ => self.static_eval(board, ply),
             };
+            static_eval = self.corrected(board, raw_eval);
             best_score = static_eval;
             if let Some(e) = tt {
                 let s = score_from_tt(e.score, ply);
@@ -2400,7 +2643,7 @@ impl Searcher {
         }
 
         let bound = if best_score >= beta { Bound::Lower } else { Bound::Upper };
-        self.tt.store(hash, best_move, score_to_tt(best_score, ply), static_eval, 0, bound);
+        self.tt.store(hash, best_move, score_to_tt(best_score, ply), raw_eval, 0, bound);
         best_score
     }
 
@@ -2815,7 +3058,12 @@ fn search_position_inner(
 
     let max_depth = limits.depth.unwrap_or(MAX_PLY as i32 - 8).clamp(1, MAX_PLY as i32 - 8);
     let nodes = Arc::new(AtomicU64::new(0));
-    let sac = sac_params_for(board);
+    let in_game = !hist.is_empty();
+    let mut sac = sac_params_ex(board, hist.contains(&board.hash()));
+    if hist.is_empty() {
+        // a bare position (analysis, a test suite): no game to save from a draw
+        sac.contempt = 0;
+    }
 
     // Tal's look: big sacrifices against the king (a piece or more, with a real attack behind
     // them) are searched again on their own at the end, with part of the time. Inside the full
@@ -2844,6 +3092,15 @@ fn search_position_inner(
     }
 
     let mut s = Searcher::new(Arc::clone(&tt), Arc::clone(&stop), Arc::clone(&nodes), true);
+    if KEEP_HISTORY.load(Ordering::Relaxed) {
+        if let Some(l) = LEARNED.lock().unwrap().take() {
+            s.history = l.history;
+            s.cont_hist = l.cont_hist;
+            s.capt_hist = l.capt_hist;
+            s.counter = l.counter;
+            s.corr_hist = l.corr_hist;
+        }
+    }
     s.parent_stop = Some(Arc::clone(&gui_stop));
     s.sac = sac;
     if print_info && (sac.bonus != SACRIFICE_BONUS.load(Ordering::Relaxed) || sac.any) {
@@ -2866,6 +3123,7 @@ fn search_position_inner(
     // A lost endgame with a checking sacrifice that only loses the piece: such a candidate
     // must not keep the rescue look out. Each one gets a short look first, and the ones far
     // below the quick score are dropped (with none left, the time goes to the rescue look).
+    let mut endgame_both = false;
     if let (Some(q), Some(h)) = (quick_score, full_hard) {
         if !tal_cands.is_empty()
             && RESCUE.load(Ordering::Relaxed)
@@ -2891,6 +3149,10 @@ fn search_position_inner(
                 limits.hard = full_hard;
                 limits.soft = full_soft;
                 s.hard_limit = full_hard;
+            } else {
+                // a sacrifice that survived its short look does not keep the rescue look out
+                // either: both run, the rescue look in the main search's share of the time
+                endgame_both = true;
             }
         }
     }
@@ -2900,7 +3162,7 @@ fn search_position_inner(
         // (whether the position is lost is asked after every iteration of the main search:
         // the quick score alone can be too rosy, and then the look would never start)
         Some(q) if RESCUE.load(Ordering::Relaxed)
-            && tal_cands.is_empty()
+            && (tal_cands.is_empty() || endgame_both)
             && q < MATE_BOUND
             && q > -MATE_BOUND
             && board.pieces(Piece::Queen).is_empty()
@@ -2963,9 +3225,24 @@ fn search_position_inner(
             MATE_NET.load(Ordering::Relaxed) && deep() && depth > 8 && best_score < TAL_MODE_BELOW.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        s.root_partial = None;
         let score = aspiration(&mut s, board, depth, best_score);
         if stop.load(Ordering::Relaxed) && depth > 1 {
-            // partial iteration: keep the move from the last completed one
+            // partial iteration: keep the move from the last completed one, unless another
+            // move already beat its score in this one (Salai's 1.f4!! turns up at depth 29,
+            // close to the end of the main search's time: a cut-off iteration lost it)
+            if let Some((m, sc)) = s.root_partial {
+                if Some(m) != best_move && sc > best_score && board.is_legal(m) {
+                    best_move = Some(m);
+                    best_score = sc;
+                    let pv = s.root_pv();
+                    let pv = if pv.first() == Some(&m) { pv } else { vec![m] };
+                    *LAST_PV.lock().unwrap() = pv.clone();
+                    if print_info {
+                        out!("info depth {} score {} pv {}", depth, format_score(sc), pv_string(board, &pv));
+                    }
+                }
+            }
             break;
         }
         let pv = s.root_pv();
@@ -3070,7 +3347,9 @@ fn search_position_inner(
         && best_score <= -RESCUE_BELOW.load(Ordering::Relaxed)
         && rescue_cut.is_some()
     {
-        let hard = full_hard.unwrap();
+        // with a sacrifice still to look at, the rescue look stays inside the main search's
+        // share: the rest is Tal's look's
+        let hard = if tal_cands.is_empty() { full_hard.unwrap() } else { main_hard.or(full_hard).unwrap() };
         let min_depth = (done_depth - 4).min(16);
         let cands: Vec<Move> = rescue_cands.iter().copied().filter(|&m| Some(m) != best_move).collect();
         // 1. a short look at each giveaway: the ones far below the main move are dropped
@@ -3138,7 +3417,12 @@ fn search_position_inner(
                 let r = if num_threads > 1 {
                     par[i].take()
                 } else {
-                    let each = hard.saturating_sub(start.elapsed()) / (n - i as u32);
+                    // the main move's look only sets the bar (and the main search has already
+                    // searched it): it gets half a share, the giveaways one each. A fortress
+                    // like 1.Nc6!! bxc6 2.Nxg5 Rxg5+ 3.Kh8 shows only a ply or two deeper than
+                    // an equal share reached at 30 s on one thread.
+                    let left = hard.saturating_sub(start.elapsed());
+                    let each = if i == 0 { left / (2 * n - 1) } else { left / (n - i as u32) };
                     rescue_one(&mut s, &stop, board, c, each, start)
                 };
                 if let Some((sc, d, pv)) = r {
@@ -3277,7 +3561,11 @@ fn search_position_inner(
                     }
                     tries_done = true;
                     let left = budget.saturating_sub(look_start.elapsed());
-                    let scan = left / 10 / root_moves.len().max(1) as u32;
+                    // each scan search needs depth 8 to count: at a tenth of what is left it can
+                    // fall short (Amann's 1.Qd8! was found in some runs and not in others), so
+                    // up to a quarter of it goes to the scan, 60 ms a move at most
+                    let n_root = root_moves.len().max(1) as u32;
+                    let scan = (left / 10 / n_root).max((left / 4 / n_root).min(Duration::from_millis(60)));
                     if cands.len() >= 3 || scan < Duration::from_millis(12) || best_score.abs() >= MATE_BOUND {
                         break;
                     }
@@ -3544,6 +3832,94 @@ fn search_position_inner(
             }
         }
     }
+    // ---- the sacrifice a decided game still owes ----
+    // A forced mate in hand, or being mated, and no sacrifice yet in this game: the game is
+    // over either way, so it gets its sacrifice on the way out. Winning, any move that gives
+    // up two pawns' worth or more and still wins outright (+10 at the least) will do: the mate
+    // can wait a move. Being mated, one that does not bring the mate any closer.
+    if OWED_SAC.load(Ordering::Relaxed)
+        && in_game
+        && skill >= 20
+        && sac.bonus > 0
+        && BEAUTIFUL_MATES.load(Ordering::Relaxed)
+        && limits.hard.is_some()
+        && best_score.abs() >= MATE_BOUND
+        && s.node_limit.is_none()
+        && limits.depth.is_none()
+        && limits.mate.is_none()
+        && ROOT_FILTER.lock().unwrap().is_empty()
+        && GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
+        && best_move.map_or(false, |bm| see_ge(board, bm, -200))
+    {
+        let bm = best_move.unwrap();
+        let winning = best_score > 0;
+        let budget = limits.hard.map(|h| (h / 5).min(Duration::from_millis(1000))).unwrap_or(Duration::from_millis(300));
+        if budget >= Duration::from_millis(10) {
+            s.stop = Arc::new(AtomicBool::new(false));
+            s.hard_limit = Some(start.elapsed() + budget);
+            let mate_plies = MATE - best_score.abs();
+            let (target, d) = if winning { (1000, (done_depth - 4).clamp(6, 16)) } else { (best_score, (mate_plies + 1).clamp(2, 24)) };
+            s.root_depth = d;
+            let stm = board.side_to_move();
+            let mut owed: Option<(i32, Move)> = None;
+            for &m in &root_moves {
+                let piece = board.piece_on(m.from).unwrap();
+                if m == bm || piece == Piece::King || see_ge(board, m, -200) {
+                    continue;
+                }
+                let mut child = board.clone();
+                child.play_unchecked(m);
+                s.hashes.push(board.hash());
+                s.stack[0].mv = Some(m);
+                s.stack[0].cont = pc12(stm, piece) * 64 + m.to as usize;
+                let sc = -s.search(&child, d, -target, -target + 1, 1, false);
+                s.hashes.pop();
+                if s.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if sc >= target {
+                    // a sacrifice that has to be taken is one for sure: after every reply we
+                    // are a pawn and a half or more down on what we had (the rule the
+                    // sacrifice count goes by)
+                    let before = eval::material_balance(board, stm);
+                    let mut forced = true;
+                    child.generate_moves(|mvs| {
+                        for r in mvs {
+                            let mut g = child.clone();
+                            g.play_unchecked(r);
+                            if eval::material_balance(&g, stm) > before - 150 {
+                                forced = false;
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    // a mate put off for an offer that need not be taken: a few times a game
+                    // at most, or an opponent who never takes would never be mated
+                    if winning && !forced && OWED_OFFERS.load(Ordering::Relaxed) >= 3 {
+                        continue;
+                    }
+                    let beauty = forced as i32 * 10_000 - see(board, m) + if piece == Piece::Queen { 500 } else { 0 };
+                    if owed.map_or(true, |(b, _)| beauty > b) {
+                        owed = Some((beauty, m));
+                    }
+                }
+            }
+            if let Some((_, m)) = owed {
+                if print_info {
+                    out!(
+                        "info string no sacrifice yet this game: {} instead of {}",
+                        cozy_chess::util::display_uci_move(board, m),
+                        cozy_chess::util::display_uci_move(board, bm)
+                    );
+                }
+                best_move = Some(m);
+                if winning {
+                    OWED_OFFERS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
     // ---- swindle when worse ----
     // When AggroChess is clearly worse, it doesn't just play the objectively "least bad" move:
     // among moves that are nearly as good, it picks the one that sets the most traps, i.e. where
@@ -3580,6 +3956,10 @@ fn search_position_inner(
     LAST_SIDE.store(board.side_to_move() as i32, Ordering::Relaxed);
     LAST_SCORE.store(best_score, Ordering::Relaxed);
     LAST_OBJ.store(if best_score.abs() < MATE_BOUND { best_score - s.root_best_sb } else { best_score }, Ordering::Relaxed);
+    if KEEP_HISTORY.load(Ordering::Relaxed) {
+        let Searcher { history, cont_hist, capt_hist, counter, corr_hist, .. } = s;
+        *LEARNED.lock().unwrap() = Some(Learned { history, cont_hist, capt_hist, counter, corr_hist });
+    }
     (best_move, best_score)
 }
 

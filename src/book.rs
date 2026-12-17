@@ -554,6 +554,24 @@ impl Book {
         if entries.is_empty() {
             return None;
         }
+        // A sacrifice the book knows (6.Bxf7+! in the Goring Gambit: a piece given for a pawn,
+        // with check) is played every time rather than by lot: it is what AggroChess is for,
+        // and its own search finds the same move.
+        let sac = entries
+            .iter()
+            .filter_map(|e| {
+                let m = cozy_chess::util::parse_uci_move(board, &e.move_string).ok()?;
+                if !board.is_legal(m) || crate::search::see(board, m) > -200 {
+                    return None;
+                }
+                let mut child = board.clone();
+                child.play_unchecked(m);
+                (!child.checkers().is_empty()).then_some((e.weight, &e.move_string))
+            })
+            .max_by_key(|&(w, _)| w);
+        if let Some((_, mv)) = sac {
+            return Some(mv.clone());
+        }
         let total_weight: u32 = entries.iter().map(|e| e.weight as u32).sum();
         if total_weight == 0 {
             let idx = prng.next_range(0, entries.len() as u64) as usize;
