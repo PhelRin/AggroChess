@@ -129,7 +129,7 @@ To change the personality, edit `AGGRESSION` or `KING_CLAMP` in `src/eval.rs`, o
    ```
 3. Find the binary at `target/release/aggro_chess.exe` (Windows) or `target/release/aggro_chess` (Linux/macOS). The opening book and both networks are built in; `ph-gambitbook.bin` next to it is optional.
 
-`cargo test --release` runs the test suite. `aggro_chess bench` prints a node count that is the same for every correct build of a version (170599 for v4.6.1 and v4.7.0), and the speed of your machine.
+`cargo test --release` runs the test suite. `aggro_chess bench` prints a node count that is the same for every correct build of a version (149836 for v5.0.0), and the speed of your machine.
 
 ### Retraining the network
 
