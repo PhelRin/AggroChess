@@ -24,6 +24,14 @@
         return btoa(s);
     }
 
+    // The share buttons open Android's share sheet (WebView has no navigator.share).
+    if (window.AggroApp && !navigator.share) {
+        navigator.share = function (d) {
+            window.AggroApp.shareText([d.text, d.url].filter(Boolean).join('\n'));
+            return Promise.resolve();
+        };
+    }
+
     // Browser downloads (PGN, picture, clip) become "Saved to Downloads" in the app.
     var click = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = function () {
