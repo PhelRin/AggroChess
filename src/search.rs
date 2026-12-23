@@ -2894,11 +2894,11 @@ fn prepares_sacrifice(board: &Board, line: &[Move]) -> bool {
 /// The quiet tries' short search of one move. It stops at the first depth (from 8 on) whose
 /// line has a sacrifice behind the move: one ply deeper the line may show something else, and
 /// a sacrifice that was seen once is worth the look.
-fn scan_try(tt: &Arc<TranspositionTable>, board: &Board, hist: &[u64], sac: SacParams, budget: Duration, m: Move, own_tal: bool) -> Option<(i32, i32, Vec<Move>)> {
+fn scan_try(tt: &Arc<TranspositionTable>, board: &Board, hist: &[u64], sac: SacParams, budget: Duration, m: Move) -> Option<(i32, i32, Vec<Move>)> {
     let start = Instant::now();
     let mut last = None;
     for depth in 8..=12 {
-        let r = sub_search_ex(tt, board, hist, sac, budget.saturating_sub(start.elapsed()), vec![m], depth, own_tal);
+        let r = sub_search_ex(tt, board, hist, sac, budget.saturating_sub(start.elapsed()), vec![m], depth, true);
         match r {
             Some(r) if r.1 >= 8 => {
                 let hit = prepares_sacrifice(board, &r.2);
@@ -3687,9 +3687,9 @@ fn search_position_inner(
                     let left = budget.saturating_sub(look_start.elapsed());
                     // each scan search needs depth 8 to count: at a tenth of what is left it can
                     // fall short (Amann's 1.Qd8! was found in some runs and not in others), so
-                    // up to a quarter of it goes to the scan, 120 ms a move at most
+                    // up to two fifths of it go to the scan, 200 ms a move at most
                     let n_root = root_moves.len().max(1) as u32;
-                    let scan = (left / 10 / n_root).max((left / 4 / n_root).min(Duration::from_millis(120)));
+                    let scan = (left / 10 / n_root).max((left * 2 / 5 / n_root).min(Duration::from_millis(200)));
                     if cands.len() >= 3 || scan < Duration::from_millis(12) || best_score.abs() >= MATE_BOUND {
                         break;
                     }
@@ -3715,7 +3715,7 @@ fn search_position_inner(
                         let (b, h, ms2) = (board.clone(), s.hashes.clone(), ms.clone());
                         let res = run_parallel(ms.len(), workers, Arc::new(move |i| {
                             let qtt = Arc::new(TranspositionTable::new(4));
-                            scan_try(&qtt, &b, &h, sac, per, ms2[i], true)
+                            scan_try(&qtt, &b, &h, sac, per, ms2[i])
                         }));
                         if per >= Duration::from_millis(10) && !ms.is_empty() {
                             TAL_MODE.store(false, Ordering::Relaxed);
@@ -3723,6 +3723,47 @@ fn search_position_inner(
                         let mut res = res.into_iter();
                         for &m in &root_moves {
                             scanned.push(if ms.contains(&m) { res.next().flatten() } else { None });
+                        }
+                    }
+                    // One thread: all the moves are searched one depth at a time, round after round,
+                    // until the scan's time is up. A move leaves the round when its line shows a
+                    // sacrifice. (Move after move, the ones at the end of the list had less time
+                    // left, and Amann's 1.Qd8! needs depth 11 to show 2.Qf6!!.)
+                    if num_threads == 1 {
+                        let scan_start = Instant::now();
+                        let scan_all = scan * n_root;
+                        scanned = vec![None; root_moves.len()];
+                        let mut open: Vec<(usize, Arc<TranspositionTable>)> = Vec::new();
+                        for (mi, &m) in root_moves.iter().enumerate() {
+                            if Some(m) == best_move || tal_cands.contains(&m) || is_capture(board, m) || m.promotion.is_some() {
+                                continue;
+                            }
+                            let mut child = board.clone();
+                            child.play_unchecked(m);
+                            if child.checkers().is_empty() {
+                                open.push((mi, Arc::new(TranspositionTable::new(2))));
+                            }
+                        }
+                        'rounds: for depth in 8..=12 {
+                            let mut still = Vec::new();
+                            for (mi, qtt) in open {
+                                let left = scan_all.saturating_sub(scan_start.elapsed());
+                                if left < Duration::from_millis(10) {
+                                    break 'rounds;
+                                }
+                                let r = sub_search(&qtt, board, &s.hashes, sac, left.min(Duration::from_millis(250)), vec![root_moves[mi]], depth);
+                                if let Some(r) = r {
+                                    if r.1 >= 8 {
+                                        let hit = prepares_sacrifice(board, &r.2);
+                                        scanned[mi] = Some(Some(r));
+                                        if hit {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                still.push((mi, qtt));
+                            }
+                            open = still;
                         }
                     }
                     for (mi, &m) in root_moves.iter().enumerate() {
@@ -3734,12 +3775,7 @@ fn search_position_inner(
                         if !child.checkers().is_empty() {
                             continue;
                         }
-                        let found = if num_threads > 1 {
-                            scanned[mi].take().flatten()
-                        } else {
-                            let qtt = Arc::new(TranspositionTable::new(4));
-                            scan_try(&qtt, board, &s.hashes, sac, scan.min(Duration::from_millis(150)), m, false)
-                        };
+                        let found = scanned.get_mut(mi).and_then(|x| x.take()).flatten();
                         let (sc, line) = match found {
                             Some((sc, d, line)) if d >= 8 => (sc, line),
                             _ => continue,
@@ -4069,6 +4105,10 @@ fn search_position_inner(
                         );
                     }
                     best_move = Some(m);
+                    if print_info {
+                        // GUIs expect the last line shown to start with the move played
+                        out!("info depth {} score {} pv {}", done_depth, format_score(best_score), crate::notation::show(board, m));
+                    }
                     LAST_SWINDLE.store(true, Ordering::Relaxed);
                 }
             }
