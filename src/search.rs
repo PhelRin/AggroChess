@@ -151,6 +151,19 @@ impl TranspositionTable {
         }
     }
 
+    /// Start loading the entries of a position that is about to be searched.
+    #[inline]
+    pub fn prefetch(&self, hash: u64) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a prefetch is only a hint, and the address is inside the table
+        unsafe {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            _mm_prefetch(self.entries.as_ptr().add(self.bucket(hash)) as *const i8, _MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = hash;
+    }
+
     pub fn probe(&self, hash: u64) -> Option<TTData> {
         let b = self.bucket(hash);
         for i in 0..2 {
@@ -1159,18 +1172,44 @@ struct MoveList {
 
 impl MoveList {
     fn new() -> Self {
-        Self {
-            moves: [Move { from: Square::A1, to: Square::A1, promotion: None }; 256],
-            scores: [0; 256],
-            len: 0,
+        // Every node has one of these: filling 1.8 kB that `push` is about to write anyway cost
+        // a few percent of the whole search.
+        // SAFETY: only `moves[..len]` and `scores[..len]` are ever read, and `push` writes both.
+        unsafe {
+            let mut l = std::mem::MaybeUninit::<Self>::uninit();
+            std::ptr::addr_of_mut!((*l.as_mut_ptr()).len).write(0);
+            l.assume_init()
         }
     }
     #[inline]
     fn push(&mut self, m: Move) {
         if self.len < 256 {
             self.moves[self.len] = m;
+            self.scores[self.len] = 0;
             self.len += 1;
         }
+    }
+    /// Bring `m` to the front (it is searched before the others are even scored).
+    fn to_front(&mut self, m: Move) -> bool {
+        match self.moves[..self.len].iter().position(|&x| x == m) {
+            Some(i) => {
+                self.moves[..self.len].swap(0, i);
+                true
+            }
+            None => false,
+        }
+    }
+    /// Drop the moves from index `i` on that `keep` turns down.
+    fn retain_from(&mut self, i: usize, keep: impl Fn(Move) -> bool) {
+        let mut n = i;
+        for j in i..self.len {
+            if keep(self.moves[j]) {
+                self.moves[n] = self.moves[j];
+                self.scores[n] = self.scores[j];
+                n += 1;
+            }
+        }
+        self.len = n;
     }
     /// Selection sort step: bring the best remaining move to index `i`.
     #[inline]
@@ -1560,7 +1599,7 @@ impl Searcher {
         s
     }
 
-    fn score_moves(&self, board: &Board, list: &mut MoveList, tt_move: Option<Move>, ply: usize) {
+    fn score_moves(&self, board: &Board, list: &mut MoveList, from: usize, tt_move: Option<Move>, ply: usize) {
         let stm = board.side_to_move();
         let them = !stm;
         let ek = board.king(them);
@@ -1579,7 +1618,7 @@ impl Searcher {
             None
         };
 
-        for i in 0..list.len {
+        for i in from..list.len {
             let m = list.moves[i];
             let s = if Some(m) == tt_move {
                 20_000_000
@@ -1964,7 +2003,12 @@ impl Searcher {
         if list.len == 0 {
             return if in_check { -MATE + ply as i32 } else { self.draw_score(board) };
         }
-        self.score_moves(board, &mut list, tt_move, ply);
+        // The table's move goes first, and often it is the only one searched: the others are
+        // scored once it has failed to cut.
+        let mut scored = !tt_move.is_some_and(|m| list.to_front(m));
+        if scored {
+            self.score_moves(board, &mut list, 0, tt_move, ply);
+        }
 
         let them = !stm;
         let ezone = eval::king_zone(board, them);
@@ -2051,8 +2095,19 @@ impl Searcher {
         } else {
             ROOT_FILTER.lock().unwrap().clone()
         };
-        for i in 0..list.len {
-            let m = list.pick(i);
+        let mut next = 0;
+        while next < list.len {
+            let i = next;
+            next += 1;
+            let m = if i == 0 && !scored {
+                list.moves[0]
+            } else {
+                if !scored {
+                    self.score_moves(board, &mut list, 1, tt_move, ply);
+                    scored = true;
+                }
+                list.pick(i)
+            };
             if Some(m) == excluded {
                 continue;
             }
@@ -2099,6 +2154,8 @@ impl Searcher {
                     if (lmp || futile) && !(mate_net && *enemy_net.get_or_insert_with(|| king_trapped(board, them))) {
                         if lmp {
                             skip_quiets = true;
+                            // none of the quiet moves left is looked at again
+                            list.retain_from(next, |x| x.promotion.is_some() || is_capture(board, x));
                         }
                         continue;
                     }
@@ -2127,6 +2184,8 @@ impl Searcher {
                     c
                 }
             };
+
+            self.tt.prefetch(child.hash());
 
             // ---- extensions ----
             let mut ext = 0;
@@ -2620,6 +2679,7 @@ impl Searcher {
             if !in_check && !is_capture(board, m) && m.promotion.is_none() && child.checkers().is_empty() {
                 continue; // not actually a check (should not happen often)
             }
+            self.tt.prefetch(child.hash());
             self.push_acc(board, m, &child, ply);
             self.stack[ply].mv = Some(m);
             self.stack[ply].cont = pc12(stm, board.piece_on(m.from).unwrap()) * 64 + m.to as usize;
@@ -2811,6 +2871,49 @@ fn parent_stop() -> Option<Arc<AtomicBool>> {
     PARENT_STOP.with(|p| p.borrow().clone())
 }
 
+/// Forcing lines are not followed when the quick score is at least this.
+pub static QUICK_SURE: AtomicI32 = AtomicI32::new(100);
+/// Share of the forcing lines' time when the position looks about level.
+pub static PRIME_LEVEL_PCT: AtomicI32 = AtomicI32::new(60);
+
+/// Does our next move on this line (the third ply) give up a piece or more?
+fn prepares_sacrifice(board: &Board, line: &[Move]) -> bool {
+    if line.len() < 3 {
+        return false;
+    }
+    let mut b = board.clone();
+    for &m in &line[..2] {
+        if !b.is_legal(m) {
+            return false;
+        }
+        b.play_unchecked(m);
+    }
+    b.is_legal(line[2]) && b.piece_on(line[2].from) != Some(Piece::King) && !see_ge(&b, line[2], -250)
+}
+
+/// The quiet tries' short search of one move. It stops at the first depth (from 8 on) whose
+/// line has a sacrifice behind the move: one ply deeper the line may show something else, and
+/// a sacrifice that was seen once is worth the look.
+fn scan_try(tt: &Arc<TranspositionTable>, board: &Board, hist: &[u64], sac: SacParams, budget: Duration, m: Move, own_tal: bool) -> Option<(i32, i32, Vec<Move>)> {
+    let start = Instant::now();
+    let mut last = None;
+    for depth in 8..=12 {
+        let r = sub_search_ex(tt, board, hist, sac, budget.saturating_sub(start.elapsed()), vec![m], depth, own_tal);
+        match r {
+            Some(r) if r.1 >= 8 => {
+                let hit = prepares_sacrifice(board, &r.2);
+                let short = r.1 < depth;
+                last = Some(r);
+                if hit || short {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    last
+}
+
 fn prime_forcing_lines(board: &Board, hist: &[u64], tt: &Arc<TranspositionTable>, sac: SacParams, budget: Duration, print_info: bool) -> Option<i32> {
     let start = Instant::now();
     let left = |start: Instant| budget.saturating_sub(start.elapsed());
@@ -2819,9 +2922,15 @@ fn prime_forcing_lines(board: &Board, hist: &[u64], tt: &Arc<TranspositionTable>
         Some(q) => q,
         None => return None,
     };
-    if quick.0 >= TAL_MODE_BELOW.load(Ordering::Relaxed) || quick.0.abs() >= MATE_BOUND {
+    // Clearly in trouble: the forcing lines get all of their time. About level: a quick score is
+    // often a repetition that isn't there (Plaskett's puzzle looks like a draw up to depth 13
+    // and lost from 14 on), so they are still followed, and a checking sacrifice found at the
+    // end of one gets part of the time. Most positions have no such line: that costs nothing.
+    let trouble = quick.0 < TAL_MODE_BELOW.load(Ordering::Relaxed);
+    if quick.0 >= QUICK_SURE.load(Ordering::Relaxed) || quick.0.abs() >= MATE_BOUND {
         return Some(quick.0);
     }
+    let budget = if trouble { budget } else { budget * PRIME_LEVEL_PCT.load(Ordering::Relaxed).clamp(0, 100) as u32 / 100 };
     // 2. our checks, the most forcing first
     let mut checks: Vec<(usize, Move)> = Vec::new();
     board.generate_moves(|mvs| {
@@ -2872,7 +2981,22 @@ fn prime_forcing_lines(board: &Board, hist: &[u64], tt: &Arc<TranspositionTable>
     let n = targets.len() as u32;
     for (i, (tb, th)) in targets.iter().enumerate() {
         let each = left(start) / (n - i as u32);
-        let r = sub_search(tt, tb, th, sac_params_for(tb), each, Vec::new(), MAX_PLY as i32 - 8);
+        // the sacrifices the line was followed for come first, on their own: among all the
+        // moves of the position they get to the depth they need too late
+        let began = Instant::now();
+        let mut all = Vec::new();
+        tb.generate_moves(|mvs| {
+            all.extend(mvs);
+            false
+        });
+        let sacs = tal_candidates(tb, &all);
+        let own = if sacs.is_empty() { None } else { sub_search(tt, tb, th, sac_params_for(tb), each / 2, sacs, MAX_PLY as i32 - 8) };
+        if print_info && std::env::var("AGGRO_LOOKDBG").is_ok() {
+            if let Some((sc, d, pv)) = &own {
+                out!("info string line's sacrifice: {} scores {} at depth {}", pv_string(tb, pv), sc, d);
+            }
+        }
+        let r = sub_search(tt, tb, th, sac_params_for(tb), each.saturating_sub(began.elapsed()), Vec::new(), MAX_PLY as i32 - 8);
         if print_info {
             if let Some((sc, d, pv)) = r {
                 out!("info string forcing line: {} scores {} at depth {}", pv_string(tb, &pv), sc, d);
@@ -3563,9 +3687,9 @@ fn search_position_inner(
                     let left = budget.saturating_sub(look_start.elapsed());
                     // each scan search needs depth 8 to count: at a tenth of what is left it can
                     // fall short (Amann's 1.Qd8! was found in some runs and not in others), so
-                    // up to a quarter of it goes to the scan, 60 ms a move at most
+                    // up to a quarter of it goes to the scan, 120 ms a move at most
                     let n_root = root_moves.len().max(1) as u32;
-                    let scan = (left / 10 / n_root).max((left / 4 / n_root).min(Duration::from_millis(60)));
+                    let scan = (left / 10 / n_root).max((left / 4 / n_root).min(Duration::from_millis(120)));
                     if cands.len() >= 3 || scan < Duration::from_millis(12) || best_score.abs() >= MATE_BOUND {
                         break;
                     }
@@ -3591,7 +3715,7 @@ fn search_position_inner(
                         let (b, h, ms2) = (board.clone(), s.hashes.clone(), ms.clone());
                         let res = run_parallel(ms.len(), workers, Arc::new(move |i| {
                             let qtt = Arc::new(TranspositionTable::new(4));
-                            sub_search_ex(&qtt, &b, &h, sac, per, vec![ms2[i]], 12, true)
+                            scan_try(&qtt, &b, &h, sac, per, ms2[i], true)
                         }));
                         if per >= Duration::from_millis(10) && !ms.is_empty() {
                             TAL_MODE.store(false, Ordering::Relaxed);
@@ -3614,19 +3738,13 @@ fn search_position_inner(
                             scanned[mi].take().flatten()
                         } else {
                             let qtt = Arc::new(TranspositionTable::new(4));
-                            sub_search(&qtt, board, &s.hashes, sac, scan.min(Duration::from_millis(80)), vec![m], 12)
+                            scan_try(&qtt, board, &s.hashes, sac, scan.min(Duration::from_millis(150)), m, false)
                         };
                         let (sc, line) = match found {
                             Some((sc, d, line)) if d >= 8 => (sc, line),
                             _ => continue,
                         };
-                        let prepared = line.len() >= 3 && {
-                            let mut b = child.clone();
-                            b.is_legal(line[1]) && {
-                                b.play_unchecked(line[1]);
-                                b.is_legal(line[2]) && b.piece_on(line[2].from) != Some(Piece::King) && !see_ge(&b, line[2], -250)
-                            }
-                        };
+                        let prepared = prepares_sacrifice(board, &line);
                         if prepared || mate_threat(&child) {
                             tries.push((sc, m));
                         }
@@ -3753,8 +3871,11 @@ fn search_position_inner(
                     // A quiet try has to be as well founded as the main move: searched about as
                     // deep, and better at its last two depths (a short search of one move alone
                     // is often too rosy).
+                    // A sacrifice searched about as deep as the main move only has to be as good
+                    // (both scores are on the same scale): a tie goes to the sacrifice.
+                    let bar = if !is_try && d >= done_depth - 4 { best_score - 1 } else { best_score + 30 };
                     let sound = !is_try || (d >= done_depth - 3 && d >= 12 && before > best_score + 30);
-                    if sound && (sc > best_score + 30 && d >= 10 && sc.abs() < MATE_BOUND || (sc >= MATE_BOUND && sc > best_score)) {
+                    if sound && (sc > bar && d >= 10 && sc.abs() < MATE_BOUND || (sc >= MATE_BOUND && sc > best_score)) {
                         best_move = Some(cand);
                         best_score = sc;
                         *LAST_PV.lock().unwrap() = pv.clone();
