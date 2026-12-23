@@ -287,3 +287,23 @@ fn hash_option_sets_the_table_size() {
     let small = search(&mut e);
     assert!(default < 200 && small > 800, "hashfull with 128 MB {}, with 1 MB {}", default, small);
 }
+
+/// Chess960: castling is read and written king-takes-rook once `UCI_Chess960` is on, the rights
+/// may be written `KQkq` or by rook file, and standard chess keeps `e1g1`.
+#[test]
+fn chess960_castling() {
+    for (option, fen, castle) in [
+        ("false", "4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1", "e1g1"),
+        ("true", "4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1", "e1h1"),
+        ("true", "4k3/8/8/8/8/8/8/1R3KR1 w KQ - 0 1", "f1g1"),
+        ("true", "4k3/8/8/8/8/8/8/1R3KR1 w GB - 0 1", "f1b1"),
+    ] {
+        let mut e = Engine::start();
+        e.send(&format!("setoption name UCI_Chess960 value {}", option));
+        e.send(&format!("position fen {}", fen));
+        e.send(&format!("go depth 2 searchmoves {}", castle));
+        let lines = e.wait_for("bestmove", Duration::from_secs(20)).expect("a move");
+        assert_eq!(bestmove(&lines), castle, "{} {}", option, fen);
+        e.send("quit");
+    }
+}

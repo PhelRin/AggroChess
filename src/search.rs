@@ -2937,7 +2937,7 @@ fn pv_string(board: &Board, pv: &[Move]) -> String {
         if !b.is_legal(m) {
             break;
         }
-        out.push(format!("{}", cozy_chess::util::display_uci_move(&b, m)));
+        out.push(format!("{}", crate::notation::show(&b, m)));
         b.play_unchecked(m);
     }
     out.join(" ")
@@ -3138,7 +3138,7 @@ fn search_position_inner(
                 match sub_search(&qtt, board, &s.hashes, sac, each, vec![c], 10) {
                     Some((sc, d, _)) => {
                         if print_info && std::env::var("AGGRO_LOOKDBG").is_ok() {
-                            out!("info string look first {} d{} {} (quick {})", cozy_chess::util::display_uci_move(board, c), d, sc, q);
+                            out!("info string look first {} d{} {} (quick {})", crate::notation::show(board, c), d, sc, q);
                         }
                         sc >= q - TAL_HOPELESS.load(Ordering::Relaxed) || sc >= MATE_BOUND
                     }
@@ -3514,7 +3514,7 @@ fn search_position_inner(
                     .filter(|(&c, r)| match r.as_ref().and_then(|x| x.as_ref()) {
                         Some(&(sc, d, _)) => {
                             if look_dbg {
-                                out!("info string look quick {} d{} {}", cozy_chess::util::display_uci_move(board, c), d, sc);
+                                out!("info string look quick {} d{} {}", crate::notation::show(board, c), d, sc);
                             }
                             sc >= best_score - 900
                         }
@@ -3532,7 +3532,7 @@ fn search_position_inner(
                         match sub_search(&qtt, board, &s.hashes, sac, quick, vec![c], 10) {
                             Some((sc, d, _)) => {
                                 if look_dbg {
-                                    out!("info string look quick {} d{} {}", cozy_chess::util::display_uci_move(board, c), d, sc);
+                                    out!("info string look quick {} d{} {}", crate::notation::show(board, c), d, sc);
                                 }
                                 sc >= best_score - 900
                             }
@@ -3633,7 +3633,7 @@ fn search_position_inner(
                     }
                     tries.sort_by(|a, b| b.0.cmp(&a.0));
                     if look_dbg {
-                        out!("info string look tries: {}", tries.iter().map(|(sc, m)| format!("{} {}", cozy_chess::util::display_uci_move(board, *m), sc)).collect::<Vec<_>>().join(", "));
+                        out!("info string look tries: {}", tries.iter().map(|(sc, m)| format!("{} {}", crate::notation::show(board, *m), sc)).collect::<Vec<_>>().join(", "));
                     }
                     for &(_, m) in tries.iter().take(want) {
                         if cands.len() >= 3 {
@@ -3738,7 +3738,7 @@ fn search_position_inner(
                         break;
                     }
                     if look_dbg {
-                        out!("info string look {} d{} {} t{} pv {}", cozy_chess::util::display_uci_move(board, cand), depth, sc, start.elapsed().as_millis(), pv_string(board, &t.root_pv()));
+                        out!("info string look {} d{} {} t{} pv {}", crate::notation::show(board, cand), depth, sc, start.elapsed().as_millis(), pv_string(board, &t.root_pv()));
                     }
                 }
                 look_stop.store(true, Ordering::Relaxed);
@@ -3748,7 +3748,7 @@ fn search_position_inner(
                 s.mate = t.mate.take();
                 if let Some((sc, d, pv)) = last {
                     if print_info {
-                        out!("info string Tal's look: {} scores {} at depth {}", cozy_chess::util::display_uci_move(board, cand), sc, d);
+                        out!("info string Tal's look: {} scores {} at depth {}", crate::notation::show(board, cand), sc, d);
                     }
                     // A quiet try has to be as well founded as the main move: searched about as
                     // deep, and better at its last two depths (a short search of one move alone
@@ -3822,8 +3822,8 @@ fn search_position_inner(
                         if print_info {
                             out!(
                                 "info string sacrificial mate {} instead of {}",
-                                cozy_chess::util::display_uci_move(board, m),
-                                cozy_chess::util::display_uci_move(board, bm)
+                                crate::notation::show(board, m),
+                                crate::notation::show(board, bm)
                             );
                         }
                         best_move = Some(m);
@@ -3909,8 +3909,8 @@ fn search_position_inner(
                 if print_info {
                     out!(
                         "info string no sacrifice yet this game: {} instead of {}",
-                        cozy_chess::util::display_uci_move(board, m),
-                        cozy_chess::util::display_uci_move(board, bm)
+                        crate::notation::show(board, m),
+                        crate::notation::show(board, bm)
                     );
                 }
                 best_move = Some(m);
@@ -3941,9 +3941,9 @@ fn search_position_inner(
                     if print_info {
                         out!(
                             "info string swindle {} (traps {:.0}%) instead of {} ({:.0}%)",
-                            cozy_chess::util::display_uci_move(board, m),
+                            crate::notation::show(board, m),
                             rate * 100.0,
-                            cozy_chess::util::display_uci_move(board, bm),
+                            crate::notation::show(board, bm),
                             best_rate * 100.0
                         );
                     }
