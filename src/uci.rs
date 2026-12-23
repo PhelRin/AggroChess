@@ -52,6 +52,7 @@ pub fn uci_loop() {
     let mut book: Option<Book> = None; // loaded lazily so `uci` answers instantly
     let own_book = true; // curated gambits always; Polyglot book used if BookPath exists
     let move_overhead: u64 = 50; // ms reserved per move for GUI / network lag
+    let mut book_ok = true;
     let mut history_hashes = vec![board.hash()];
     let mut prev_plies: usize = 0;
 
@@ -99,7 +100,7 @@ pub fn uci_loop() {
 
         match tokens[0] {
             "uci" => {
-                out!("id name AggroChess 5.0");
+                out!("id name AggroChess 5.1");
                 out!("id author Rinarto Gibson");
                 // Only a few knobs are exposed on purpose. Everything else (contempt, time
                 // safety margin) is fixed at tuned defaults. Hash keeps its default of 128 MB;
@@ -112,6 +113,7 @@ pub fn uci_loop() {
                 out!("option name Hash type spin default {} min 1 max 65536", search::TT_SIZE_MB.load(Ordering::Relaxed));
                 // tells the GUI the engine can think on the opponent's time ("go ponder")
                 out!("option name Ponder type check default false");
+                out!("option name UCI_Chess960 type check default false");
                 out!("uciok");
             }
             "isready" => {
@@ -133,11 +135,11 @@ pub fn uci_loop() {
                     let name_end = value_pos.unwrap_or(tokens.len());
                     let name = tokens[np + 1..name_end].join(" ").to_lowercase();
                     let value = value_pos.map(|vp| tokens[vp + 1..].join(" ")).unwrap_or_default();
-                    // Only Threads and BookPath are user settings. Everything else (swindle
+                    // Threads, Hash, BookPath and UCI_Chess960 are the user settings. Everything else (swindle
                     // mode, the tuning knobs) is fixed; the knobs answer only in a
                     // development run (AGGRO_DEV set), for testing.
                     let dev = std::env::var_os("AGGRO_DEV").is_some();
-                    let name = if dev || name == "threads" || name == "bookpath" || name == "hash" { name } else { String::new() };
+                    let name = if dev || name == "threads" || name == "bookpath" || name == "hash" || name == "uci_chess960" { name } else { String::new() };
                     match name.as_str() {
                         "threads" => {
                             if let Ok(t) = value.parse::<usize>() {
@@ -147,6 +149,9 @@ pub fn uci_loop() {
                         "bookpath" => {
                             book_path = value.clone();
                             book = None;
+                        }
+                        "uci_chess960" => {
+                            crate::notation::CHESS960.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
                         }
                         "hash" => {
                             // the table is made at the next isready (or search) in the new size
@@ -543,6 +548,8 @@ pub fn uci_loop() {
                     }
                 };
                 board = start_board;
+                // the opening books know standard chess only
+                book_ok = !crate::notation::chess960() || (board == Board::default() || (board.fullmove_number() > 1 && crate::notation::standard_castling(&board)));
                 history_hashes.clear();
                 history_hashes.push(board.hash());
                 // material (White's view) before each move, and who moved, for sacrifice tracking
@@ -554,7 +561,7 @@ pub fn uci_loop() {
                 let mut promos: Vec<i32> = Vec::new();
                 if let Some(start) = moves_index {
                     for &mv_str in &tokens[start.min(tokens.len())..] {
-                        match cozy_chess::util::parse_uci_move(&board, mv_str) {
+                        match crate::notation::parse(&board, mv_str) {
                             Ok(mv) if board.is_legal(mv) => {
                                 movers.push(board.side_to_move());
                                 let takes = board.color_on(mv.to) == Some(!board.side_to_move())
@@ -658,7 +665,7 @@ pub fn uci_loop() {
                         "searchmoves" => {
                             let mut f = Vec::new();
                             while let Some(t) = tokens.get(i + 1) {
-                                match cozy_chess::util::parse_uci_move(&board, t) {
+                                match crate::notation::parse(&board, t) {
                                     Ok(mv) if board.is_legal(mv) => {
                                         f.push(mv);
                                         i += 1;
@@ -675,7 +682,7 @@ pub fn uci_loop() {
                 *search::ROOT_FILTER.lock().unwrap() = searchmoves.clone();
 
                 // Opening book (only for normal timed games / plain "go")
-                if own_book && !pondering && limits.depth.is_none() && limits.nodes.is_none() && limits.mate.is_none() && !infinite && searchmoves.is_empty() {
+                if own_book && book_ok && !pondering && limits.depth.is_none() && limits.nodes.is_none() && limits.mate.is_none() && !infinite && searchmoves.is_empty() {
                     if book.is_none() {
                         book = Some(Book::new(&book_path));
                     }
@@ -685,7 +692,7 @@ pub fn uci_loop() {
                     let seen = |h: u64| history_hashes[..history_hashes.len().saturating_sub(1)].contains(&h);
                     let repeating = seen(board.hash());
                     if let Some(bm) = book.as_ref().filter(|_| !repeating).and_then(|b| b.get_move(&board)) {
-                        if let Ok(mv) = cozy_chess::util::parse_uci_move(&board, &bm) {
+                        if let Ok(mv) = crate::notation::parse(&board, &bm) {
                             let again = board.is_legal(mv) && {
                                 let mut after = board.clone();
                                 after.play_unchecked(mv);
@@ -693,7 +700,7 @@ pub fn uci_loop() {
                             };
                             if board.is_legal(mv) && !again {
                                 out!("info string book move");
-                                out!("bestmove {}", cozy_chess::util::display_uci_move(&board, mv));
+                                out!("bestmove {}", crate::notation::show(&board, mv));
                                 let _ = io::stdout().flush();
                                 continue;
                             }
@@ -771,11 +778,11 @@ pub fn uci_loop() {
                                         after.play_unchecked(mv);
                                         out!(
                                             "bestmove {} ponder {}",
-                                            cozy_chess::util::display_uci_move(&search_board, mv),
-                                            cozy_chess::util::display_uci_move(&after, p)
+                                            crate::notation::show(&search_board, mv),
+                                            crate::notation::show(&after, p)
                                         )
                                     }
-                                    None => out!("bestmove {}", cozy_chess::util::display_uci_move(&search_board, mv)),
+                                    None => out!("bestmove {}", crate::notation::show(&search_board, mv)),
                                 },
                                 None => out!("bestmove 0000"),
                             }
@@ -790,7 +797,7 @@ pub fn uci_loop() {
                         let quick = Limits { depth: Some(1), ..Default::default() };
                         let (best, _) = search::search_position(&board, &history_hashes, quick, Arc::new(AtomicBool::new(false)), false);
                         match best {
-                            Some(mv) => out!("bestmove {}", cozy_chess::util::display_uci_move(&board, mv)),
+                            Some(mv) => out!("bestmove {}", crate::notation::show(&board, mv)),
                             None => out!("bestmove 0000"),
                         }
                         search_open_ended = false;
@@ -874,11 +881,18 @@ pub fn parse_position(tokens: &[&str]) -> Result<(Board, Option<usize>), String>
 /// an en passant square that cannot be is dropped. An impossible board (two kings, pawns on
 /// the first rank, the side not to move in check) is still an error.
 pub fn parse_fen(fields: &[&str]) -> Result<Board, String> {
-    let exact = fields.join(" ");
-    let first_err = match Board::from_fen(&exact, false) {
+    let frc = crate::notation::chess960();
+    // Chess960: castling rights by rook file, whichever way the GUI wrote them
+    let given: Vec<String> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| if frc && i == 2 { crate::notation::shredder_rights(fields[0], f) } else { f.to_string() })
+        .collect();
+    let first_err = match Board::from_fen(&given.join(" "), frc) {
         Ok(b) => return Ok(b),
         Err(e) => format!("{:?}", e),
     };
+    let fields: Vec<&str> = given.iter().map(|s| s.as_str()).collect();
     if fields.len() < 2 {
         return Err(first_err);
     }
@@ -886,13 +900,13 @@ pub fn parse_fen(fields: &[&str]) -> Result<Board, String> {
     let half = get(4, "0").parse::<i64>().map(|v| v.clamp(0, 100)).unwrap_or(0);
     let full = get(5, "1").parse::<i64>().map(|v| v.clamp(1, u16::MAX as i64)).unwrap_or(1);
     let (placement, stm, castling, ep) = (fields[0], fields[1], get(2, "-"), get(3, "-"));
-    let try_fen = |castling: &str, ep: &str| Board::from_fen(&format!("{} {} {} {} {} {}", placement, stm, castling, ep, half, full), false);
+    let try_fen = |castling: &str, ep: &str| Board::from_fen(&format!("{} {} {} {} {} {}", placement, stm, castling, ep, half, full), frc);
     let mut eps = vec![ep];
     if ep != "-" {
         eps.push("-");
     }
     // castling rights: the largest subset of the given ones that is valid
-    let rights: Vec<char> = castling.chars().filter(|c| "KQkq".contains(*c)).collect();
+    let rights: Vec<char> = castling.chars().filter(|c| if frc { *c != '-' } else { "KQkq".contains(*c) }).collect();
     let mut subsets: Vec<u32> = (0..(1u32 << rights.len())).collect();
     subsets.sort_by_key(|s| std::cmp::Reverse(s.count_ones()));
     for ep in eps {

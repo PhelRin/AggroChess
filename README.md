@@ -2,12 +2,13 @@
 
 **AggroChess** is an aggressive, sacrificial chess engine written in Rust, in the spirit of Mikhail Tal. It is built to be *fun to play against*: it castles into attacks, throws pawns at your king, keeps pieces on the board, avoids draws, and will happily give up material to rip your king open. The goal is not to beat Stockfish. The goal is to play the kind of chess people enjoy losing to (and occasionally beating).
 
-Current version: **5.0.0**. What changed in each version is on the [Releases](https://github.com/PhelRin/AggroChess/releases) page.
+Current version: **5.1.0**. What changed in each version is on the [Releases](https://github.com/PhelRin/AggroChess/releases) page.
 
 * **Play it in your browser:** https://playaggro.netlify.app/ (game review, clocks, premoves, play from any position, share links and highlight clips).
 * **Play it on Android:** the APK in the [latest release](https://github.com/PhelRin/AggroChess/releases/latest) is an app: install it and play AggroChess offline. Chess apps such as DroidFish can also use it as their engine.
 * **Watch it solve puzzles:** https://playaggro.netlify.app/puzzles.html
 * **Use it in a chess GUI:** download `aggro_chess.exe` (Windows) or `aggro_chess-linux-x86_64` (Linux) from the latest release. It is a standard UCI engine, so it works in Coliseum, Arena, Cute Chess, BanksiaGUI, lichess-bot and others. The release also has a WebAssembly build for web projects.
+* **Play variants with it:** `aggro_variants.exe` (Windows) and `aggro_variants-linux-x86_64` (Linux) in the same release are **AggroChess Variants**, its sister engine for crazyhouse, atomic, antichess, horde, king of the hill, three-check and racing kings. See [variants/](variants/README.md). Chess960 is played by AggroChess itself.
 
 ## What it does
 
@@ -26,26 +27,28 @@ Against 5.0 Dev 1 at 40+0.4 it sacrificed in 393 of 400 games (Dev 1 in 387). Of
 
 ### It plays the famous sacrifices
 
-Given 30 seconds on one core, it finds all twelve positions of `tests/famous.epd`, among them Morphy's 10.Nxb5 and 13.Rxd7 from the Opera Game, Fischer's 11...Na4 and 17...Be6 against Byrne, the Evergreen Game's 20.Rxe7+, Kasparov's 24.Rxd4 against Topalov, the Greek gift, the Evans Gambit and the Göring Gambit.
+Given 30 seconds on one core, it finds all 19 positions of `tests/famous.epd`, among them Morphy's 10.Nxb5 and 13.Rxd7 from the Opera Game, Fischer's 11...Na4 and 17...Be6 against Byrne, the Evergreen Game's 20.Rxe7+, Kasparov's 24.Rxd4 against Topalov, Rubinstein's 22...Rxc3, Edward Lasker's 11.Qxh7+, Botvinnik's 30.Ba3 against Capablanca, Kotov's 30...Qxh3+, Nezhmetdinov's 24...Rxf4 and Wei Yi's 22.Rxf7. It finds them with the colours swapped too, three runs out of three each way (5.1; two of them are opening book moves, so those only count one way).
 
 ### It solves studies that engines get wrong
 
-30 seconds, 1 thread, each position run 8 times:
+30 seconds, 1 thread, each position run three times as it is and three times with the colours swapped (5.1):
 
-| Puzzle | Solved |
-|---|---|
-| Plaskett's Puzzle, 1.Nf6+!! (the one only Tal solved) | 8 / 8 |
-| Plaskett's Puzzle, the Tal move 3.Bc2+!! | 7 / 8 |
-| Topalov-Shirov 1998, 47...Bh3!! | 8 / 8 |
-| Asauskas-Malisauskas 2004, Qf6+!! | 8 / 8 |
-| Penrose's Puzzle (holds the fortress and knows it is a draw) | 8 / 8 |
-| The Weird Check, 1.Rd6+!! | 8 / 8 |
-| Friedel's study, 1.Ba4+!! | 8 / 8 |
-| The Nc6 study, 1.Nc6!! | 8 / 8 |
-| Amann's study, 1.Qd8!! | 8 / 8 |
-| The Rxh1 study, 1.Rxh1!! | 7 / 8 |
-| Salai's study, 1.f4!! | 8 / 8 |
-| Smyslov's study, 1.f6!! | 8 / 8 |
+| Puzzle | As it is | Colours swapped |
+|---|---|---|
+| Plaskett's Puzzle, 1.Nf6+!! (the one only Tal solved) | 2 / 3 | 3 / 3 |
+| Plaskett's Puzzle, the Tal move 3.Bc2+!! | 3 / 3 | 3 / 3 |
+| Topalov-Shirov 1998, 47...Bh3!! | 3 / 3 | 3 / 3 |
+| Asauskas-Malisauskas 2004, Qf6+!! | 3 / 3 | 3 / 3 |
+| Penrose's Puzzle (holds the fortress) | 3 / 3 | not run |
+| The Weird Check, 1.Rd6+!! | 3 / 3 | 3 / 3 |
+| Friedel's study, 1.Ba4+!! | 3 / 3 | 3 / 3 |
+| The Nc6 study, 1.Nc6!! | 2 / 3 | 2 / 3 |
+| Amann's study, 1.Qd8!! | 3 / 3 | 3 / 3 |
+| The Rxh1 study, 1.Rxh1!! | 3 / 3 | 3 / 3 |
+| Salai's study, 1.f4!! | 3 / 3 | 3 / 3 |
+| Smyslov's study, 1.f6!! | 3 / 3 | 3 / 3 |
+
+These need the time: on a processor that is busy with other work, the hardest ones are missed more often.
 
 The positions are in `tests/`. For comparison, Stockfish 17.1 was given the first seven at the same setting (30 seconds, one core) when they were added: it missed both Plaskett positions, the Weird Check and Friedel's study, found Qf6+ in one of two runs, and held Penrose's fortress while scoring it as lost. That is one setting; with more threads or more time its results can differ. Stockfish 16, given Smyslov's study for a minute on one core, played 1.c7 and scored it 0.00.
 
@@ -109,13 +112,14 @@ Using AggroChess in a project of your own? Open an issue and it can be added her
 
 ## UCI options
 
-Only four settings are exposed. Everything else is fixed: Aggression 220, Sacrifice Appetite 300 (growing until it has sacrificed, then 60), Contempt 50, swindles on, 50 ms move overhead.
+Only five settings are exposed. Everything else is fixed: Aggression 220, Sacrifice Appetite 300 (growing until it has sacrificed, then 60), Contempt 50, swindles on, 50 ms move overhead.
 
 | Option | Default | What it does |
 |---|---|---|
 | `Threads` | CPU cores (max 8) | How many CPU threads the engine uses. |
 | `BookPath` | ph-gambitbook.bin | Optional Polyglot `.bin` opening book, used only after the built-in gambit lines run out. If the file doesn't exist, the engine thinks for itself from there. |
 | `Hash` | 128 | Hash table size in MB, made at the next `isready`. With several threads 128 MB fills within seconds, so long analysis gains from more. |
+| `UCI_Chess960` | false | Chess960 (Fischer Random). GUIs switch it on by themselves for a Chess960 game. The built-in opening book is only used from the normal starting position. |
 | `Ponder` | false | Tells the GUI the engine can think on the opponent's time (`go ponder`, `ponderhit`). The engine also names the reply it expects: `bestmove e7d6 ponder c3c4`. |
 
 To change the personality, edit `AGGRESSION` or `KING_CLAMP` in `src/eval.rs`, or `SACRIFICE_BONUS`, `AFTER_SAC_BONUS`, `CHAIN_BONUS` and the sacrifice pressure settings (`PRESSURE_START`, `PRESSURE_STEP`) in `src/search.rs`, and rebuild.
@@ -129,7 +133,7 @@ To change the personality, edit `AGGRESSION` or `KING_CLAMP` in `src/eval.rs`, o
    ```
 3. Find the binary at `target/release/aggro_chess.exe` (Windows) or `target/release/aggro_chess` (Linux/macOS). The opening book and both networks are built in; `ph-gambitbook.bin` next to it is optional.
 
-`cargo test --release` runs the test suite. `aggro_chess bench` prints a node count that is the same for every correct build of a version (149836 for v5.0.0), and the speed of your machine.
+`cargo test --release` runs the test suite. `aggro_chess bench` prints a node count that is the same for every correct build of a version (144567 for v5.1.0), and the speed of your machine.
 
 ### Retraining the network
 

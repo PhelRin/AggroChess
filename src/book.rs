@@ -438,7 +438,7 @@ pub(crate) fn build_book() -> (BookMap, Vec<String>) {
                 break;
             };
             if board.side_to_move() == mine && weight > 0 {
-                let uci = format!("{}", cozy_chess::util::display_uci_move(&board, mv));
+                let uci = format!("{}", crate::notation::show(&board, mv));
                 let entry = map.entry(board.hash()).or_default();
                 match entry.iter_mut().find(|(u, _)| *u == uci) {
                     Some(e) => e.1 = e.1.max(weight),
@@ -463,7 +463,7 @@ fn known_moves() -> &'static std::collections::HashSet<(u64, String)> {
             for tok in text.split_whitespace() {
                 let san = tok.split('{').next().unwrap_or(tok);
                 let Some(mv) = parse_san(&board, san) else { break };
-                set.insert((board.hash(), format!("{}", cozy_chess::util::display_uci_move(&board, mv))));
+                set.insert((board.hash(), format!("{}", crate::notation::show(&board, mv))));
                 board.play(mv);
             }
         }
@@ -531,7 +531,7 @@ impl Book {
             let legal: Vec<&(String, u32)> = cands
                 .iter()
                 .filter(|(u, _)| {
-                    cozy_chess::util::parse_uci_move(board, u).is_ok_and(|m| board.is_legal(m))
+                    crate::notation::parse(board, u).is_ok_and(|m| board.is_legal(m))
                 })
                 .collect();
             let total: u32 = legal.iter().map(|c| c.1).sum();
@@ -560,7 +560,7 @@ impl Book {
         let sac = entries
             .iter()
             .filter_map(|e| {
-                let m = cozy_chess::util::parse_uci_move(board, &e.move_string).ok()?;
+                let m = crate::notation::parse(board, &e.move_string).ok()?;
                 if !board.is_legal(m) || crate::search::see(board, m) > -200 {
                     return None;
                 }
@@ -646,7 +646,7 @@ mod dump {
             for tok in text.split_whitespace() {
                 let san = tok.split('{').next().unwrap();
                 let mv = parse_san(&board, san).unwrap();
-                let uci = format!("{}", cozy_chess::util::display_uci_move(&board, mv));
+                let uci = format!("{}", crate::notation::show(&board, mv));
                 if board.side_to_move() == mine {
                     out.push_str(&format!("{}\t{}\t{}\t{}\n", side, path.join(" "), uci, san));
                 }

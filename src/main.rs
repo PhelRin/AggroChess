@@ -8,8 +8,25 @@ pub mod datagen;
 pub mod eval;
 pub mod matesearch;
 pub mod nnue;
+pub mod notation;
 pub mod search;
 pub mod uci;
+
+fn perft(b: &cozy_chess::Board, d: u32) -> u64 {
+    if d == 0 {
+        return 1;
+    }
+    let mut n = 0;
+    b.generate_moves(|ms| {
+        for m in ms {
+            let mut c = b.clone();
+            c.play_unchecked(m);
+            n += perft(&c, d - 1);
+        }
+        false
+    });
+    n
+}
 
 fn main() {
     let default_threads = std::thread::available_parallelism()
@@ -63,7 +80,7 @@ fn main() {
         // matefind "<fen>" "<moves>" <max moves> <seconds>
         let mut b: cozy_chess::Board = args[2].parse().unwrap();
         for mv in args[3].split_whitespace() {
-            let m = cozy_chess::util::parse_uci_move(&b, mv).unwrap();
+            let m = crate::notation::parse(&b, mv).unwrap();
             b.play(m);
         }
         let n: u8 = args[4].parse().unwrap();
@@ -74,14 +91,14 @@ fn main() {
         if std::env::var("PNS").is_ok() {
             let r = matesearch::prove_mate(&b, n, std::time::Duration::from_secs_f64(secs), &stop, td);
             match r {
-                Some((m, nodes)) => println!("proved mate with {} ({} nodes, {:.1}s)", cozy_chess::util::display_uci_move(&b, m), nodes, t.elapsed().as_secs_f64()),
+                Some((m, nodes)) => println!("proved mate with {} ({} nodes, {:.1}s)", crate::notation::show(&b, m), nodes, t.elapsed().as_secs_f64()),
                 None => println!("no proof ({:.1}s)", t.elapsed().as_secs_f64()),
             }
             return;
         }
         let r = matesearch::find_mate(&b, n, std::time::Duration::from_secs_f64(secs), &stop, td);
         match r {
-            Some((m, k, nodes)) => println!("mate in {} with {} ({} nodes, {:.1}s)", k, cozy_chess::util::display_uci_move(&b, m), nodes, t.elapsed().as_secs_f64()),
+            Some((m, k, nodes)) => println!("mate in {} with {} ({} nodes, {:.1}s)", k, crate::notation::show(&b, m), nodes, t.elapsed().as_secs_f64()),
             None => println!("no mate found ({:.1}s)", t.elapsed().as_secs_f64()),
         }
         return;
@@ -117,10 +134,17 @@ fn main() {
         let t = std::time::Instant::now();
         for _ in 0..n { let mut a = nnue::Accumulator::default(); a.refresh(black_box(&b)); black_box(&a); }
         println!("nnue refresh          {:.0} ns", t.elapsed().as_nanos() as f64 / n as f64);
-        let m = cozy_chess::util::parse_uci_move(&b, "c4d5").unwrap();
+        let m = crate::notation::parse(&b, "c4d5").unwrap();
         let t = std::time::Instant::now();
         for _ in 0..n { let mut a = black_box(&acc).clone(); a.apply(black_box(&b), m); black_box(&a); }
         println!("nnue capture update   {:.0} ns", t.elapsed().as_nanos() as f64 / n as f64);
+        return;
+    }
+    if args.len() > 1 && args[1] == "perft" {
+        // perft "<fen>" <depth>: Chess960 castling rights are understood
+        notation::CHESS960.store(true, std::sync::atomic::Ordering::Relaxed);
+        let b = uci::parse_fen(&args[2].split_whitespace().collect::<Vec<_>>()).expect("fen");
+        println!("{}", perft(&b, args[3].parse().unwrap()));
         return;
     }
     if args.len() > 1 && args[1] == "bench" {
@@ -187,7 +211,7 @@ mod tests {
                 let stop = Arc::new(AtomicBool::new(false));
                 let (mv, score) =
                     search::iterative_deepening(&b, &[b.hash()], depth, Some(Duration::from_millis(ms)), stop);
-                let s = mv.map(|m| cozy_chess::util::display_uci_move(&b, m).to_string()).unwrap_or_default();
+                let s = mv.map(|m| crate::notation::show(&b, m).to_string()).unwrap_or_default();
                 (s, score)
             })
             .unwrap()
@@ -208,7 +232,7 @@ mod tests {
         let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_millis(500)), hard: Some(std::time::Duration::from_millis(1000)), nodes: None, asked: None, mate: None };
         let (m, score) = search::search_position(&b, &[], limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
         assert!(score >= search::MATE_BOUND);
-        assert_eq!(format!("{}", cozy_chess::util::display_uci_move(&b, m.unwrap())), "d3d8");
+        assert_eq!(format!("{}", crate::notation::show(&b, m.unwrap())), "d3d8");
     }
 
     #[test]
@@ -231,7 +255,7 @@ mod tests {
         let book = book::Book::new("ph-gambitbook.bin");
         let b = Board::default();
         let mv = book.get_move(&b).expect("book should have a move for startpos");
-        let m = cozy_chess::util::parse_uci_move(&b, &mv).unwrap();
+        let m = crate::notation::parse(&b, &mv).unwrap();
         assert!(b.is_legal(m));
     }
 
@@ -348,16 +372,16 @@ mod tests {
     fn see_values() {
         let _g = crate::eval::test_lock();
         let b = board("4k3/4b3/2n5/8/8/8/8/4R1K1 w - - 0 1");
-        let m = cozy_chess::util::parse_uci_move(&b, "e1e7").unwrap();
+        let m = crate::notation::parse(&b, "e1e7").unwrap();
         assert!(!search::see_ge(&b, m, 0), "Rxe7 loses the exchange");
         assert!(search::see_ge(&b, m, -200));
 
         let b = board("4k3/8/2p5/1B6/8/8/8/6K1 w - - 0 1");
-        let m = cozy_chess::util::parse_uci_move(&b, "b5c6").unwrap();
+        let m = crate::notation::parse(&b, "b5c6").unwrap();
         assert_eq!(search::see(&b, m), 100);
 
         let b = board("4k3/8/8/3PpP2/8/8/8/4K3 w - e6 0 2");
-        let m = cozy_chess::util::parse_uci_move(&b, "d5e6").unwrap();
+        let m = crate::notation::parse(&b, "d5e6").unwrap();
         assert_eq!(search::see(&b, m), 100);
     }
 
@@ -366,12 +390,12 @@ mod tests {
         let _g = crate::eval::test_lock();
         let mut b = Board::default();
         for mv in ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5"] {
-            let m = cozy_chess::util::parse_uci_move(&b, mv).unwrap();
+            let m = crate::notation::parse(&b, mv).unwrap();
             b.play(m);
         }
-        let m = cozy_chess::util::parse_uci_move(&b, "e1g1").unwrap();
+        let m = crate::notation::parse(&b, "e1g1").unwrap();
         assert!(b.is_legal(m));
-        assert_eq!(cozy_chess::util::display_uci_move(&b, m).to_string(), "e1g1");
+        assert_eq!(crate::notation::show(&b, m).to_string(), "e1g1");
     }
 
     #[test]
@@ -380,7 +404,7 @@ mod tests {
         let mut b = Board::default();
         let mut hist = vec![b.hash()];
         for mv in ["g1f3", "g8f6", "f3g1", "f6g8"] {
-            let m = cozy_chess::util::parse_uci_move(&b, mv).unwrap();
+            let m = crate::notation::parse(&b, mv).unwrap();
             b.play(m);
             hist.push(b.hash());
         }
@@ -504,7 +528,7 @@ mod tests {
         let b: Board = fen.parse().unwrap();
         let limits = search::Limits { depth: Some(depth), ..Default::default() };
         let (m, score) = search::search_position(&b, &[], limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
-        (format!("{}", cozy_chess::util::display_uci_move(&b, m.unwrap())), score)
+        (format!("{}", crate::notation::show(&b, m.unwrap())), score)
     }
 
     #[test]
@@ -562,7 +586,7 @@ mod tests {
         let t = std::time::Duration::from_millis(ms);
         let limits = search::Limits { soft: Some(t), hard: Some(t), ..Default::default() };
         let (m, _) = search::search_position(&b, hist, limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
-        format!("{}", cozy_chess::util::display_uci_move(&b, m.unwrap()))
+        format!("{}", crate::notation::show(&b, m.unwrap()))
     }
 
     #[test]
@@ -579,7 +603,7 @@ mod tests {
         let m = game_search(fen, &[before.hash()], 300);
         assert_ne!(m, "e2e8", "the mate should wait for a sacrifice");
         let b: Board = fen.parse().unwrap();
-        let mv = cozy_chess::util::parse_uci_move(&b, &m).unwrap();
+        let mv = crate::notation::parse(&b, &m).unwrap();
         assert!(!search::see_ge(&b, mv, -200), "{} gives nothing", m);
         // the offer can be declined: after three of them it just mates
         search::OWED_OFFERS.store(3, Ordering::Relaxed);
@@ -659,12 +683,12 @@ mod tests {
         }
         let mut b: Board = "8/3P3k/n2K3p/2p3n1/1b4N1/2p1p1P1/8/3B4 w - - 0 1".parse().unwrap();
         for m in ["g4f6", "h7g7", "f6h5", "g7g6"] {
-            let mv = cozy_chess::util::parse_uci_move(&b, m).unwrap();
+            let mv = crate::notation::parse(&b, m).unwrap();
             b.play(mv);
         }
         let limits = search::Limits { depth: None, soft: Some(std::time::Duration::from_secs(30)), hard: Some(std::time::Duration::from_secs(30)), nodes: None, asked: None, mate: None };
         let (m, score) = search::search_position(&b, &[], limits, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false);
-        assert_eq!(format!("{}", cozy_chess::util::display_uci_move(&b, m.unwrap())), "d1c2", "score {}", score);
+        assert_eq!(format!("{}", crate::notation::show(&b, m.unwrap())), "d1c2", "score {}", score);
     }
 
 }
