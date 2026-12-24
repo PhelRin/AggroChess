@@ -275,13 +275,36 @@ pub fn uci_loop() {
                                 search::SEEK_WON.store(v, Ordering::Relaxed);
                             }
                         }
-                        "x_seekgive" => {
+                        "x_seekkeep" => {
                             if let Ok(v) = value.trim().parse() {
-                                search::SEEK_GIVE.store(v, Ordering::Relaxed);
+                                search::SEEK_KEEP.store(v, Ordering::Relaxed);
                             }
                         }
                         "x_seek" => {
                             search::SEEK_SAC.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
+                        }
+                        "x_sacfloordeep" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::SAC_FLOOR_DEEP.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_egpieces" => {
+                            if let Ok(v) = value.trim().parse() {
+                                crate::nnue::EG_PIECES.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_owedkeep" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::OWED_KEEP.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_meant" => {
+                            search::MEANT.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
+                        }
+                        "x_pressby" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::PRESS_BY.store(v, Ordering::Relaxed);
+                            }
                         }
                         "x_lineworth" => {
                             search::LINE_WORTH.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
@@ -602,13 +625,17 @@ pub fn uci_loop() {
                         }
                     }
                 }
-                let (_, last_sac) = count_sacrifices_ex(&mat_hist, &movers, &caps, &promos);
-                let sacs = lasting_sacrifices(&pts, &movers);
+                let (loose, last_sac) = count_sacrifices_ex(&mat_hist, &movers, &caps, &promos);
+                search::GAME_PLY.store(movers.len() as i32, Ordering::Relaxed);
+                let sacs = lasting_sacrifices(&pts, &movers, &search::WORTH_LOG.lock().unwrap());
                 let before = pts[pts.len().saturating_sub(3)];
                 search::SAC_BASE[0].store(before, Ordering::Relaxed);
                 search::SAC_BASE[1].store(-before, Ordering::Relaxed);
-                search::GAME_SACS[0].store(sacs[0], Ordering::Relaxed);
-                search::GAME_SACS[1].store(sacs[1], Ordering::Relaxed);
+                for side in 0..2 {
+                    search::REAL_SACS[side].store(sacs[side], Ordering::Relaxed);
+                    let by = if search::PRESS_BY.load(Ordering::Relaxed) == 0 { loose[side] } else { sacs[side] };
+                    search::GAME_SACS[side].store(by, Ordering::Relaxed);
+                }
                 for side in 0..2 {
                     // own moves since that side's latest sacrifice (1 = its previous move)
                     let ago = if last_sac[side] < 0 { 1000 } else { ((movers.len() as i64 - last_sac[side]) + 1) / 2 };
@@ -1023,7 +1050,14 @@ pub fn count_sacrifices_ex(mat_hist: &[i32], movers: &[cozy_chess::Color], caps:
 /// half of a trade, or a piece grabbed on the way into one, is none. A sacrifice younger than
 /// three moves counts for the time being: when the material comes straight back, the game still
 /// owes one. `pts[k]` is the balance in points before move `k`.
-pub fn lasting_sacrifices(pts: &[i32], movers: &[cozy_chess::Color]) -> [i32; 2] {
+pub fn lasting_sacrifices(pts: &[i32], movers: &[cozy_chess::Color], worth: &[Option<i32>]) -> [i32; 2] {
+    // it was meant: seeing the capture that comes next, the engine still liked its position as
+    // well as a move earlier (within a pawn), or was still winning. A piece that is being lost
+    // anyway shows as a drop there.
+    let meant = |k: usize| !search::MEANT.load(Ordering::Relaxed) || match (worth.get(k).copied().flatten(), k.checked_sub(2).and_then(|j| worth.get(j).copied().flatten())) {
+        (Some(now), Some(before)) => now >= 200 || now >= before.min(800) - 100,
+        _ => true,
+    };
     let mut out = [0; 2];
     for side in [cozy_chess::Color::White, cozy_chess::Color::Black] {
         let sign = if side == cozy_chess::Color::White { 1 } else { -1 };
@@ -1034,7 +1068,7 @@ pub fn lasting_sacrifices(pts: &[i32], movers: &[cozy_chess::Color]) -> [i32; 2]
                 base = base.min(pts[k - 2] * sign);
             }
             let lasts = movers[k] == side && base >= -1 && [k + 2, k + 4, k + 6].iter().filter_map(|&j| pts.get(j)).all(|&x| x * sign - base <= -2);
-            if lasts {
+            if lasts && meant(k) {
                 out[side as usize] += 1;
                 k += 6;
             }

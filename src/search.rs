@@ -30,6 +30,8 @@ pub static CONTEMPT: AtomicI32 = AtomicI32::new(50);
 pub static SACRIFICE_BONUS: AtomicI32 = AtomicI32::new(300);
 /// A sacrifice only gets the bonus if its line scores at least this much.
 pub static SAC_FLOOR: AtomicI32 = AtomicI32::new(-100);
+/// ...and at a long think, which can follow a sacrifice that does not look sound at first.
+pub static SAC_FLOOR_DEEP: AtomicI32 = AtomicI32::new(-100);
 pub static SKILL: AtomicI32 = AtomicI32::new(20);
 /// Evaluate with the NNUE (plus the personality layer) instead of the classical evaluation.
 pub static USE_NNUE: AtomicBool = AtomicBool::new(true);
@@ -678,7 +680,7 @@ impl SacParams {
     pub fn base() -> Self {
         SacParams {
             bonus: SACRIFICE_BONUS.load(Ordering::Relaxed),
-            floor: SAC_FLOOR.load(Ordering::Relaxed),
+            floor: if deep() { SAC_FLOOR_DEEP.load(Ordering::Relaxed) } else { SAC_FLOOR.load(Ordering::Relaxed) },
             units: SAC_FULL_UNITS.load(Ordering::Relaxed),
             any: false,
             chain: chain_bonus(),
@@ -776,10 +778,31 @@ pub static NOSAC_REPEAT_CONTEMPT: AtomicI32 = AtomicI32::new(100);
 /// ...and a game that is won (a forced mate) or lost (being mated) without one gets it on the
 /// way out: see `owed_sacrifice`.
 pub static SEEK_SAC: AtomicBool = AtomicBool::new(true);
-/// The move it starts to look, what counts as won, and what a level game may pay (centipawns).
+/// The move it starts to look, what counts as won, and what has to be left of it (centipawns).
+/// Only in games that are clearly won: looking in level games too cost about 120 Elo.
 pub static SEEK_FROM: AtomicI32 = AtomicI32::new(12);
-pub static SEEK_WON: AtomicI32 = AtomicI32::new(250);
-pub static SEEK_GIVE: AtomicI32 = AtomicI32::new(40);
+pub static SEEK_WON: AtomicI32 = AtomicI32::new(600);
+pub static OWED_KEEP: AtomicI32 = AtomicI32::new(400);
+/// Real sacrifices made in this game, by colour: material given up on purpose that stayed given
+/// up. A won game without one gets a look for one. (GAME_SACS goes by the looser, older count and
+/// sets the appetite: with the strict count there it kept on giving after losing a piece.)
+pub static REAL_SACS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+pub static PRESS_BY: AtomicI32 = AtomicI32::new(0);
+pub static MEANT: AtomicBool = AtomicBool::new(true);
+pub static SEEK_KEEP: AtomicI32 = AtomicI32::new(350);
+/// How many moves the game has seen (set by the UCI layer), and what the engine thought its
+/// position was worth when it moved, by that number: a sacrifice is one only when it was meant.
+pub static GAME_PLY: AtomicI32 = AtomicI32::new(0);
+pub static WORTH_LOG: std::sync::Mutex<Vec<Option<i32>>> = std::sync::Mutex::new(Vec::new());
+
+fn log_worth(worth: i32) {
+    let ply = GAME_PLY.load(Ordering::Relaxed).clamp(0, 2000) as usize;
+    let mut log = WORTH_LOG.lock().unwrap();
+    log.truncate(ply);
+    log.resize(ply, None);
+    log.push(Some(worth));
+}
+
 /// The balance in points a sacrifice is measured from, by colour (set by the UCI layer).
 pub static SAC_BASE: [AtomicI32; 2] = [AtomicI32::new(100), AtomicI32::new(100)];
 
@@ -3211,6 +3234,7 @@ fn search_position_inner(
     let max_depth = limits.depth.unwrap_or(MAX_PLY as i32 - 8).clamp(1, MAX_PLY as i32 - 8);
     let nodes = Arc::new(AtomicU64::new(0));
     let in_game = !hist.is_empty();
+    crate::nnue::choose_net(board);
     let mut sac = sac_params_ex(board, hist.contains(&board.hash()));
     if hist.is_empty() {
         // a bare position (analysis, a test suite): no game to save from a draw
@@ -3419,7 +3443,8 @@ fn search_position_inner(
                 "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} time {} pv {}",
                 depth,
                 s.seldepth,
-                format_score(score),
+                // what the line is worth: the sacrifice bonus picks moves, it is no advantage
+                format_score(if score.abs() < MATE_BOUND { score - s.root_best_sb } else { score }),
                 total_nodes,
                 (total_nodes as u128 * 1000 / ms) as u64,
                 tt.hashfull(),
@@ -3964,7 +3989,7 @@ fn search_position_inner(
             let mate_plies = MATE - best_score;
             // no sacrifice yet this game: a mating sacrifice may take a little longer, and it has
             // to be a real one (two pawns or more), so the game gets its sacrifice
-            let nosac = GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0;
+            let nosac = REAL_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0;
             let (slack, min_loss) = if nosac { (8, -200) } else { (4, -90) };
             if mate_plies <= 11 + (slack - 4) && see_ge(board, bm, min_loss) {
                 // "go mate N" asked for a mate in N moves: a prettier mate must not be longer
@@ -4018,11 +4043,13 @@ fn search_position_inner(
         }
     }
     // ---- the sacrifice this game still owes, while it is being played ----
-    // From move SEEK_FROM on, a game without a real sacrifice gets a look at every one there is
+    // A game that is clearly won and has had no real sacrifice gets a look at every one there is
     // on the board, each on its own and judged without any bonus. It is played when the material
-    // stays given up along the best line and the position keeps its result: a won game stays won,
-    // a level one stays (about) level.
+    // stays given up along the best line and the game stays clearly won.
     let worth = if best_score.abs() < MATE_BOUND { best_score - s.root_best_sb } else { best_score };
+    if std::env::var("AGGRO_SEEKDBG").is_ok() {
+        eprintln!("seek? in_game {} skill {} bonus {} score {} worth {} hard {:?} nodes {:?} depth {:?} filter {} sacs {} done {} base {}", in_game, skill, sac.bonus, best_score, worth, limits.hard, s.node_limit, limits.depth, ROOT_FILTER.lock().unwrap().len(), REAL_SACS[board.side_to_move() as usize].load(Ordering::Relaxed), done_depth, SAC_BASE[board.side_to_move() as usize].load(Ordering::Relaxed));
+    }
     if SEEK_SAC.load(Ordering::Relaxed)
         && in_game
         && skill >= 20
@@ -4033,19 +4060,14 @@ fn search_position_inner(
         && limits.depth.is_none()
         && limits.mate.is_none()
         && ROOT_FILTER.lock().unwrap().is_empty()
-        && GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
+        && REAL_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
         && board.fullmove_number() as i32 >= SEEK_FROM.load(Ordering::Relaxed)
         && done_depth >= 6
-        && worth >= -60
+        && worth >= SEEK_WON.load(Ordering::Relaxed)
     {
         let stm = board.side_to_move();
         let base = SAC_BASE[stm as usize].load(Ordering::Relaxed).min(points(board, stm));
-        let late = board.fullmove_number() as i32 - SEEK_FROM.load(Ordering::Relaxed);
-        let target = if worth >= SEEK_WON.load(Ordering::Relaxed) {
-            (worth * 2 / 5).max(200)
-        } else {
-            (worth - (SEEK_GIVE.load(Ordering::Relaxed) + 4 * late).min(130)).max(-80)
-        };
+        let target = SEEK_KEEP.load(Ordering::Relaxed);
         let left = limits.hard.map_or(Duration::ZERO, |h| h.saturating_sub(start.elapsed()));
         let budget = (start.elapsed() * 2 / 5).min(left / 2).min(Duration::from_millis(1500));
         if base >= -1 && budget >= Duration::from_millis(5) {
@@ -4113,6 +4135,9 @@ fn search_position_inner(
                     if s.stop.load(Ordering::Relaxed) {
                         break 'seek;
                     }
+                    if std::env::var("AGGRO_SEEKDBG").is_ok() {
+                        eprintln!("  try {} -> {} (goal {}) real {} line {}", m, sc, goal, real(&line), line.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "));
+                    }
                     if sc >= goal && (sc >= MATE_BOUND || real(&line)) && found.map_or(true, |(f, _)| sc > f) {
                         found = Some((sc, m));
                     }
@@ -4139,7 +4164,7 @@ fn search_position_inner(
     // ---- the sacrifice a decided game still owes ----
     // A forced mate in hand, or being mated, and no sacrifice yet in this game: the game is
     // over either way, so it gets its sacrifice on the way out. Winning, any move that gives
-    // up two pawns' worth or more and still wins outright (+10 at the least) will do: the mate
+    // up two pawns' worth or more and still wins (+4 at the least) will do: the mate
     // can wait a move. Being mated, one that does not bring the mate any closer.
     if OWED_SAC.load(Ordering::Relaxed)
         && in_game
@@ -4152,7 +4177,7 @@ fn search_position_inner(
         && limits.depth.is_none()
         && limits.mate.is_none()
         && ROOT_FILTER.lock().unwrap().is_empty()
-        && GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
+        && REAL_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
         && best_move.map_or(false, |bm| see_ge(board, bm, -200))
     {
         let bm = best_move.unwrap();
@@ -4162,7 +4187,7 @@ fn search_position_inner(
             s.stop = Arc::new(AtomicBool::new(false));
             s.hard_limit = Some(start.elapsed() + budget);
             let mate_plies = MATE - best_score.abs();
-            let (target, d) = if winning { (1000, (done_depth - 4).clamp(6, 16)) } else { (best_score, (mate_plies + 1).clamp(2, 24)) };
+            let (target, d) = if winning { (OWED_KEEP.load(Ordering::Relaxed), (done_depth - 4).clamp(6, 16)) } else { (best_score, (mate_plies + 1).clamp(2, 24)) };
             s.root_depth = d;
             let stm = board.side_to_move();
             let mut owed: Option<(i32, Move)> = None;
@@ -4264,6 +4289,9 @@ fn search_position_inner(
     LAST_SIDE.store(board.side_to_move() as i32, Ordering::Relaxed);
     LAST_SCORE.store(best_score, Ordering::Relaxed);
     LAST_OBJ.store(if best_score.abs() < MATE_BOUND { best_score - s.root_best_sb } else { best_score }, Ordering::Relaxed);
+    if in_game {
+        log_worth(LAST_OBJ.load(Ordering::Relaxed));
+    }
     if KEEP_HISTORY.load(Ordering::Relaxed) {
         let Searcher { history, cont_hist, capt_hist, counter, corr_hist, .. } = s;
         *LEARNED.lock().unwrap() = Some(Learned { history, cont_hist, capt_hist, counter, corr_hist });

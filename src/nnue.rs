@@ -96,8 +96,26 @@ fn parse(v: &[u8]) -> Net {
     Net { ft_w, ft_b, out_w, out_b }
 }
 
+/// The endgame net: searches that start with few pieces on the board (EG_PIECES or fewer) use
+/// this one throughout. It is the net of versions 4 and 5. The newer main net has seen fifteen
+/// times the games and judges middlegames far better, but it is less sure of the fortresses and
+/// queen-against-rook endings that studies are made of.
+static EG_BYTES: &[u8] = include_bytes!("../aggro-eg.nnue");
+static EG: OnceLock<Net> = OnceLock::new();
+static EG_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static EG_PIECES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(16);
+
+/// Called at the start of every search, before anything is evaluated.
+pub fn choose_net(root: &Board) {
+    let few = H == 256 && root.occupied().len() as i32 <= EG_PIECES.load(std::sync::atomic::Ordering::Relaxed);
+    EG_ON.store(few, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[inline]
 pub fn net() -> &'static Net {
+    if EG_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return EG.get_or_init(|| parse(EG_BYTES));
+    }
     NET.get_or_init(|| match std::env::var("AGGRO_NET") {
         Ok(f) => parse(&std::fs::read(f).expect("AGGRO_NET file")),
         Err(_) => parse(NET_BYTES),
