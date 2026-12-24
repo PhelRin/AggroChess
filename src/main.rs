@@ -600,6 +600,7 @@ mod tests {
         search::LAST_OBJ.store(0, Ordering::Relaxed);
         // no sacrifice yet this game: Qe8# can wait a move, a rook is given first
         search::GAME_SACS[0].store(0, Ordering::Relaxed);
+        search::REAL_SACS[0].store(0, Ordering::Relaxed);
         let m = game_search(fen, &[before.hash()], 300);
         assert_ne!(m, "e2e8", "the mate should wait for a sacrifice");
         let b: Board = fen.parse().unwrap();
@@ -611,9 +612,11 @@ mod tests {
         // with a sacrifice already made, it mates at once
         search::OWED_OFFERS.store(0, Ordering::Relaxed);
         search::GAME_SACS[0].store(1, Ordering::Relaxed);
+        search::REAL_SACS[0].store(1, Ordering::Relaxed);
         assert_eq!(game_search(fen, &[before.hash()], 300), "e2e8");
         // and a bare position (analysis, no game) is simply solved
         search::GAME_SACS[0].store(0, Ordering::Relaxed);
+        search::REAL_SACS[0].store(0, Ordering::Relaxed);
         assert_eq!(game_search(fen, &[], 300), "e2e8");
         search::OWED_OFFERS.store(0, Ordering::Relaxed);
         search::LAST_SCORE.store(0, Ordering::Relaxed);
