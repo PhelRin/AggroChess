@@ -781,7 +781,7 @@ pub static SEEK_SAC: AtomicBool = AtomicBool::new(true);
 /// The move it starts to look, what counts as won, and what has to be left of it (centipawns).
 /// Only in games that are clearly won: looking in level games too cost about 120 Elo.
 pub static SEEK_FROM: AtomicI32 = AtomicI32::new(12);
-pub static SEEK_WON: AtomicI32 = AtomicI32::new(600);
+pub static SEEK_WON: AtomicI32 = AtomicI32::new(400);
 pub static OWED_KEEP: AtomicI32 = AtomicI32::new(400);
 /// Real sacrifices made in this game, by colour: material given up on purpose that stayed given
 /// up. A won game without one gets a look for one. (GAME_SACS goes by the looser, older count and
@@ -789,7 +789,7 @@ pub static OWED_KEEP: AtomicI32 = AtomicI32::new(400);
 pub static REAL_SACS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 pub static PRESS_BY: AtomicI32 = AtomicI32::new(0);
 pub static MEANT: AtomicBool = AtomicBool::new(true);
-pub static SEEK_KEEP: AtomicI32 = AtomicI32::new(350);
+pub static SEEK_KEEP: AtomicI32 = AtomicI32::new(250);
 /// How many moves the game has seen (set by the UCI layer), and what the engine thought its
 /// position was worth when it moved, by that number: a sacrifice is one only when it was meant.
 pub static GAME_PLY: AtomicI32 = AtomicI32::new(0);
