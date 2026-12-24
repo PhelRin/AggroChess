@@ -29,7 +29,7 @@ pub static CONTEMPT: AtomicI32 = AtomicI32::new(50);
 /// Root bonus (centipawns) for moves that give up material. 0 = off.
 pub static SACRIFICE_BONUS: AtomicI32 = AtomicI32::new(300);
 /// A sacrifice only gets the bonus if its line scores at least this much.
-pub static SAC_FLOOR: AtomicI32 = AtomicI32::new(-310);
+pub static SAC_FLOOR: AtomicI32 = AtomicI32::new(-100);
 pub static SKILL: AtomicI32 = AtomicI32::new(20);
 /// Evaluate with the NNUE (plus the personality layer) instead of the classical evaluation.
 pub static USE_NNUE: AtomicBool = AtomicBool::new(true);
@@ -742,6 +742,8 @@ pub static PRESSURE_STEP: AtomicI32 = AtomicI32::new(15);
 /// Winning without having sacrificed (own score at least this, 0 = off): every material
 /// sacrifice that keeps the line at or above WIN_SAC_FLOOR gets the full bonus, so a won
 /// game still has its sacrifice before it ends.
+/// Judge a line by its worth without any sacrifice bonus (floor, winning, decided).
+pub static LINE_WORTH: AtomicBool = AtomicBool::new(true);
 pub static WIN_SAC_AT: AtomicI32 = AtomicI32::new(400);
 /// Giving material back counts: see `sac_params_for`.
 pub static GIVE_BACK: AtomicBool = AtomicBool::new(true);
@@ -773,6 +775,21 @@ pub static NOSAC_CONTEMPT: AtomicI32 = AtomicI32::new(25);
 pub static NOSAC_REPEAT_CONTEMPT: AtomicI32 = AtomicI32::new(100);
 /// ...and a game that is won (a forced mate) or lost (being mated) without one gets it on the
 /// way out: see `owed_sacrifice`.
+pub static SEEK_SAC: AtomicBool = AtomicBool::new(true);
+/// The move it starts to look, what counts as won, and what a level game may pay (centipawns).
+pub static SEEK_FROM: AtomicI32 = AtomicI32::new(12);
+pub static SEEK_WON: AtomicI32 = AtomicI32::new(250);
+pub static SEEK_GIVE: AtomicI32 = AtomicI32::new(40);
+/// The balance in points a sacrifice is measured from, by colour (set by the UCI layer).
+pub static SAC_BASE: [AtomicI32; 2] = [AtomicI32::new(100), AtomicI32::new(100)];
+
+/// Material balance in points (1 3 3 5 9), as people count it.
+pub fn points(board: &Board, side: Color) -> i32 {
+    [(Piece::Pawn, 1), (Piece::Knight, 3), (Piece::Bishop, 3), (Piece::Rook, 5), (Piece::Queen, 9)]
+        .iter()
+        .map(|&(p, v)| v * (board.colored_pieces(side, p).len() as i32 - board.colored_pieces(!side, p).len() as i32))
+        .sum()
+}
 pub static OWED_SAC: AtomicBool = AtomicBool::new(true);
 /// How often this game a mate has been put off for a sacrifice (reset with a new game).
 pub static OWED_OFFERS: AtomicI32 = AtomicI32::new(0);
@@ -821,6 +838,8 @@ pub fn sac_params_ex(board: &Board, repeated: bool) -> SacParams {
         p.floor = p.floor.max(-100);
     }
     let moves = board.fullmove_number() as i32 - PRESSURE_START.load(Ordering::Relaxed);
+    // (what the position is worth, not what the search hoped to be paid in bonuses)
+    let last_score = if LINE_WORTH.load(Ordering::Relaxed) { last_obj } else { last_score };
     let last = last_score.abs();
     // a decided game ends soon (and a sacrifice costs little there): hurry
     // (a won game owes its sacrifice from +4 on: the quick wins were the games that ended without one)
@@ -1266,6 +1285,8 @@ pub struct Searcher {
     stack: [StackEntry; MAX_PLY + 4],
     pv: Box<[[Option<Move>; MAX_PLY + 1]; MAX_PLY + 1]>,
     pv_len: [usize; MAX_PLY + 1],
+    /// sacrifice bonuses along the best line from here: the line's real worth is its score less these
+    pv_sb: [i32; MAX_PLY + 1],
     pub hashes: Vec<u64>,
     root_color: Color,
     root_depth: i32,
@@ -1338,6 +1359,7 @@ impl Searcher {
             stack: [StackEntry { eval: EVAL_NONE, mv: None, cont: NO_CONT, excluded: None }; MAX_PLY + 4],
             pv: Box::new([[None; MAX_PLY + 1]; MAX_PLY + 1]),
             pv_len: [0; MAX_PLY + 1],
+            pv_sb: [0; MAX_PLY + 1],
             hashes: Vec::with_capacity(1024),
             root_color: Color::White,
             root_depth: 0,
@@ -1758,6 +1780,7 @@ impl Searcher {
         let pv_node = beta - alpha > 1;
         let root = ply == 0;
         self.pv_len[ply] = ply;
+        self.pv_sb[ply] = 0;
 
         let in_check = !board.checkers().is_empty();
         if in_check && ply < MAX_PLY - 8 {
@@ -2396,13 +2419,16 @@ impl Searcher {
                 draw_researches += 1;
                 score = -self.search(&child, new_depth, -wb, INF, ply + 1, false);
             }
+            // The bonuses for the sacrifices still to come in this line are no part of its worth:
+            // without this a line could sit two bonuses below the floor and still be paid for.
+            let later = if pv_node && score > wa && LINE_WORTH.load(Ordering::Relaxed) { self.pv_sb[ply + 1] } else { 0 };
             let mut sb_added = 0;
             if sb != 0 && score >= wb && score < self.sac.floor && deep() && !self.stop.load(Ordering::Relaxed) {
                 // The shifted window failed high, but below the floor the bonus does not apply:
                 // the score is only a bound, so it must not be used as the move's value. Search
                 // the move again with the true window.
                 score = -self.search(&child, new_depth, -beta, -alpha, ply + 1, false);
-            } else if sb != 0 && score >= self.sac.floor && score.abs() < MATE_BOUND {
+            } else if sb != 0 && score - later >= self.sac.floor && score.abs() < MATE_BOUND {
                 score += sb;
                 sb_added = sb;
             }
@@ -2427,11 +2453,12 @@ impl Searcher {
                 if score > alpha {
                     best_move = Some(m);
                     if root {
-                        self.root_best_sb = sb_added;
+                        self.root_best_sb = sb_added + if LINE_WORTH.load(Ordering::Relaxed) && pv_node { self.pv_sb[ply + 1] } else { 0 };
                         self.root_partial = Some((m, score));
                     }
                     if pv_node {
                         self.update_pv(ply, m);
+                        self.pv_sb[ply] = sb_added + self.pv_sb[ply + 1];
                     }
                     if score >= beta {
                         break;
@@ -2507,6 +2534,7 @@ impl Searcher {
     pub fn qsearch(&mut self, board: &Board, mut alpha: i32, beta: i32, ply: usize, qply: usize) -> i32 {
         if ply <= MAX_PLY {
             self.pv_len[ply] = ply;
+        self.pv_sb[ply] = 0;
         }
         self.nodes += 1;
         self.check_time();
@@ -3985,6 +4013,125 @@ fn search_position_inner(
                         }
                         best_move = Some(m);
                     }
+                }
+            }
+        }
+    }
+    // ---- the sacrifice this game still owes, while it is being played ----
+    // From move SEEK_FROM on, a game without a real sacrifice gets a look at every one there is
+    // on the board, each on its own and judged without any bonus. It is played when the material
+    // stays given up along the best line and the position keeps its result: a won game stays won,
+    // a level one stays (about) level.
+    let worth = if best_score.abs() < MATE_BOUND { best_score - s.root_best_sb } else { best_score };
+    if SEEK_SAC.load(Ordering::Relaxed)
+        && in_game
+        && skill >= 20
+        && sac.bonus > 0
+        && best_score.abs() < MATE_BOUND
+        && limits.hard.is_some()
+        && s.node_limit.is_none()
+        && limits.depth.is_none()
+        && limits.mate.is_none()
+        && ROOT_FILTER.lock().unwrap().is_empty()
+        && GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
+        && board.fullmove_number() as i32 >= SEEK_FROM.load(Ordering::Relaxed)
+        && done_depth >= 6
+        && worth >= -60
+    {
+        let stm = board.side_to_move();
+        let base = SAC_BASE[stm as usize].load(Ordering::Relaxed).min(points(board, stm));
+        let late = board.fullmove_number() as i32 - SEEK_FROM.load(Ordering::Relaxed);
+        let target = if worth >= SEEK_WON.load(Ordering::Relaxed) {
+            (worth * 2 / 5).max(200)
+        } else {
+            (worth - (SEEK_GIVE.load(Ordering::Relaxed) + 4 * late).min(130)).max(-80)
+        };
+        let left = limits.hard.map_or(Duration::ZERO, |h| h.saturating_sub(start.elapsed()));
+        let budget = (start.elapsed() * 2 / 5).min(left / 2).min(Duration::from_millis(1500));
+        if base >= -1 && budget >= Duration::from_millis(5) {
+            let real = |line: &[Move]| -> bool {
+                // the balance at our next three turns
+                let mut b = board.clone();
+                let mut turns = 0;
+                for (i, &m) in line.iter().enumerate() {
+                    if !b.is_legal(m) {
+                        break;
+                    }
+                    b.play_unchecked(m);
+                    if i % 2 == 1 {
+                        if points(&b, stm) - base > -2 {
+                            return false;
+                        }
+                        turns += 1;
+                        if turns == 3 {
+                            break;
+                        }
+                    }
+                }
+                turns >= 1
+            };
+            let already = best_move.map_or(false, |bm| {
+                let pv = LAST_PV.lock().unwrap().clone();
+                pv.first() == Some(&bm) && pv.len() >= 6 && real(&pv)
+            });
+            if !already {
+                s.stop = Arc::new(AtomicBool::new(false));
+                s.hard_limit = Some(start.elapsed() + budget);
+                let bonus = s.sac;
+                s.sac.bonus = 0;
+                let d = (done_depth - 2).clamp(5, 14);
+                let mut found: Option<(i32, Move)> = None;
+                'seek: for &m in &root_moves {
+                    let piece = board.piece_on(m.from).unwrap();
+                    if Some(m) == best_move || piece == Piece::King {
+                        continue;
+                    }
+                    let mut child = board.clone();
+                    child.play_unchecked(m);
+                    if child.status() != cozy_chess::GameStatus::Ongoing || (see_ge(board, m, -150) && hangs_material(&child) < 200) {
+                        continue;
+                    }
+                    s.hashes.push(board.hash());
+                    s.stack[0].mv = Some(m);
+                    s.stack[0].cont = pc12(stm, piece) * 64 + m.to as usize;
+                    let goal = found.map_or(target, |(f, _)| f);
+                    let mut sc = -INF;
+                    let mut line: Vec<Move> = vec![m];
+                    for dd in [d / 2, d] {
+                        s.root_depth = dd;
+                        sc = -s.search(&child, dd, -goal, -goal + 1, 1, false);
+                        if sc < goal || s.stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    if sc >= goal && !s.stop.load(Ordering::Relaxed) {
+                        // an exact score and the line that goes with it
+                        sc = -s.search(&child, d, -INF, -goal + 1, 1, false);
+                        line.extend((1..s.pv_len[1]).filter_map(|i| s.pv[1][i]));
+                    }
+                    s.hashes.pop();
+                    if s.stop.load(Ordering::Relaxed) {
+                        break 'seek;
+                    }
+                    if sc >= goal && (sc >= MATE_BOUND || real(&line)) && found.map_or(true, |(f, _)| sc > f) {
+                        found = Some((sc, m));
+                    }
+                }
+                s.sac = bonus;
+                if let Some((sc, m)) = found {
+                    if print_info {
+                        out!(
+                            "info string a sacrifice for this game: {} ({}) instead of {} ({})",
+                            crate::notation::show(board, m),
+                            sc,
+                            best_move.map_or(String::new(), |bm| crate::notation::show(board, bm)),
+                            worth
+                        );
+                        out!("info depth {} score {} pv {}", d, format_score(sc), crate::notation::show(board, m));
+                    }
+                    best_move = Some(m);
+                    best_score = sc;
+                    s.root_best_sb = 0;
                 }
             }
         }

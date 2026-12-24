@@ -265,6 +265,27 @@ pub fn uci_loop() {
                                 search::NULL_VERIFY_DEPTH.store(v, Ordering::Relaxed);
                             }
                         }
+                        "x_seekfrom" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::SEEK_FROM.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_seekwon" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::SEEK_WON.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_seekgive" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::SEEK_GIVE.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_seek" => {
+                            search::SEEK_SAC.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
+                        }
+                        "x_lineworth" => {
+                            search::LINE_WORTH.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
+                        }
                         "x_zugz" => {
                             search::ZUGZWANG_GUARD.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
                         }
@@ -554,6 +575,7 @@ pub fn uci_loop() {
                 history_hashes.push(board.hash());
                 // material (White's view) before each move, and who moved, for sacrifice tracking
                 let mut mat_hist = vec![sac_material(&board)];
+                let mut pts: Vec<i32> = vec![search::points(&board, cozy_chess::Color::White)];
                 let mut movers = Vec::new();
                 // the square each move captured on (None: not a capture), to tell a trade from a sacrifice
                 let mut caps: Vec<Option<cozy_chess::Square>> = Vec::new();
@@ -571,6 +593,7 @@ pub fn uci_loop() {
                                 board.play_unchecked(mv);
                                 history_hashes.push(board.hash());
                                 mat_hist.push(sac_material(&board));
+                                pts.push(search::points(&board, cozy_chess::Color::White));
                             }
                             _ => {
                                 out!("info string Illegal move in position: {}", mv_str);
@@ -579,7 +602,11 @@ pub fn uci_loop() {
                         }
                     }
                 }
-                let (sacs, last_sac) = count_sacrifices_ex(&mat_hist, &movers, &caps, &promos);
+                let (_, last_sac) = count_sacrifices_ex(&mat_hist, &movers, &caps, &promos);
+                let sacs = lasting_sacrifices(&pts, &movers);
+                let before = pts[pts.len().saturating_sub(3)];
+                search::SAC_BASE[0].store(before, Ordering::Relaxed);
+                search::SAC_BASE[1].store(-before, Ordering::Relaxed);
                 search::GAME_SACS[0].store(sacs[0], Ordering::Relaxed);
                 search::GAME_SACS[1].store(sacs[1], Ordering::Relaxed);
                 for side in 0..2 {
@@ -988,6 +1015,33 @@ pub fn count_sacrifices_ex(mat_hist: &[i32], movers: &[cozy_chess::Color], caps:
         }
     }
     (sacs, last)
+}
+
+/// Has each side made a real sacrifice? Two points or more given up (the exchange, two pawns,
+/// a piece for a pawn) and still missing at the side's next three turns, by a side that was not
+/// already behind. The balance is measured from the lower of the last two turns, so the second
+/// half of a trade, or a piece grabbed on the way into one, is none. A sacrifice younger than
+/// three moves counts for the time being: when the material comes straight back, the game still
+/// owes one. `pts[k]` is the balance in points before move `k`.
+pub fn lasting_sacrifices(pts: &[i32], movers: &[cozy_chess::Color]) -> [i32; 2] {
+    let mut out = [0; 2];
+    for side in [cozy_chess::Color::White, cozy_chess::Color::Black] {
+        let sign = if side == cozy_chess::Color::White { 1 } else { -1 };
+        let mut k = 0;
+        while k + 2 < pts.len() {
+            let mut base = pts[k] * sign;
+            if k >= 2 {
+                base = base.min(pts[k - 2] * sign);
+            }
+            let lasts = movers[k] == side && base >= -1 && [k + 2, k + 4, k + 6].iter().filter_map(|&j| pts.get(j)).all(|&x| x * sign - base <= -2);
+            if lasts {
+                out[side as usize] += 1;
+                k += 6;
+            }
+            k += 1;
+        }
+    }
+    out
 }
 
 fn stop_and_join(stop: &Arc<AtomicBool>, handle: &mut Option<std::thread::JoinHandle<()>>) {

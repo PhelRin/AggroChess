@@ -11,7 +11,19 @@
 use cozy_chess::{Board, Color, Move, Piece, Square};
 use std::sync::OnceLock;
 
-pub const H: usize = 256;
+/// Hidden size; NET_H at build time gives an engine for a net of another size (development).
+pub const H: usize = match option_env!("NET_H") {
+    Some(v) => {
+        let b = v.as_bytes();
+        let (mut i, mut n) = (0, 0);
+        while i < b.len() {
+            n = n * 10 + (b[i] - b'0') as usize;
+            i += 1;
+        }
+        n
+    }
+    None => 256,
+};
 const INPUTS: usize = 768;
 const BUCKETS: usize = 8;
 const SCALE: i32 = 400;
@@ -55,7 +67,7 @@ fn ocb_net() -> &'static Net {
 /// Is this an ending the second net is for?
 #[inline]
 pub fn is_ocb(board: &Board) -> bool {
-    OCB_NET_ON.load(std::sync::atomic::Ordering::Relaxed) && crate::eval::ocb_scale(board).is_some() && crate::eval::buried_bishop(board)
+    H == 256 && OCB_NET_ON.load(std::sync::atomic::Ordering::Relaxed) && crate::eval::ocb_scale(board).is_some() && crate::eval::buried_bishop(board)
 }
 
 /// The second net's verdict (side to move's view). Worked out from scratch: these endings
