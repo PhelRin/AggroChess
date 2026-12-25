@@ -4055,7 +4055,10 @@ fn search_position_inner(
                     // is often too rosy).
                     // A sacrifice searched about as deep as the main move only has to be as good
                     // (both scores are on the same scale): a tie goes to the sacrifice.
-                    let bar = if !is_try && d >= done_depth - 4 { best_score - 1 } else { best_score + 30 };
+                    // And when both win clearly, the sacrifice is what this engine plays: it may be
+                    // up to three quarters of a pawn behind the quiet win.
+                    let both_win = best_score >= 300 && sc >= 300;
+                    let bar = if !is_try && d >= done_depth - 4 { best_score - if both_win { 75 } else { 1 } } else { best_score + 30 };
                     let sound = !is_try || (d >= done_depth - 3 && d >= 12 && before > best_score + 30);
                     if sound && (sc > bar && d >= 10 && sc.abs() < MATE_BOUND || (sc >= MATE_BOUND && sc > best_score)) {
                         best_move = Some(cand);
@@ -4178,9 +4181,6 @@ fn search_position_inner(
     // on the board, each on its own and judged without any bonus. It is played when the material
     // stays given up along the best line and the game stays clearly won.
     let worth = if best_score.abs() < MATE_BOUND { best_score - s.root_best_sb } else { best_score };
-    if std::env::var("AGGRO_SEEKDBG").is_ok() {
-        eprintln!("seek? in_game {} skill {} bonus {} score {} worth {} hard {:?} nodes {:?} depth {:?} filter {} sacs {} done {} base {}", in_game, skill, sac.bonus, best_score, worth, limits.hard, s.node_limit, limits.depth, ROOT_FILTER.lock().unwrap().len(), REAL_SACS[board.side_to_move() as usize].load(Ordering::Relaxed), done_depth, SAC_BASE[board.side_to_move() as usize].load(Ordering::Relaxed));
-    }
     if SEEK_SAC.load(Ordering::Relaxed)
         && in_game
         && skill >= 20
@@ -4265,9 +4265,6 @@ fn search_position_inner(
                     s.hashes.pop();
                     if s.stop.load(Ordering::Relaxed) {
                         break 'seek;
-                    }
-                    if std::env::var("AGGRO_SEEKDBG").is_ok() {
-                        eprintln!("  try {} -> {} (goal {}) real {} line {}", m, sc, goal, real(&line), line.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "));
                     }
                     if sc >= goal && (sc >= MATE_BOUND || real(&line)) && found.map_or(true, |(f, _)| sc > f) {
                         found = Some((sc, m));

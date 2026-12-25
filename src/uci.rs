@@ -100,7 +100,7 @@ pub fn uci_loop() {
 
         match tokens[0] {
             "uci" => {
-                out!("id name AggroChess 5.1");
+                out!("id name AggroChess 5.2");
                 out!("id author Rinarto Gibson");
                 // Only a few knobs are exposed on purpose. Everything else (contempt, time
                 // safety margin) is fixed at tuned defaults. Hash keeps its default of 128 MB;
