@@ -100,7 +100,7 @@ pub fn uci_loop() {
 
         match tokens[0] {
             "uci" => {
-                out!("id name AggroChess 5.1");
+                out!("id name AggroChess 5.2");
                 out!("id author Rinarto Gibson");
                 // Only a few knobs are exposed on purpose. Everything else (contempt, time
                 // safety margin) is fixed at tuned defaults. Hash keeps its default of 128 MB;
@@ -264,6 +264,53 @@ pub fn uci_loop() {
                             if let Ok(v) = value.trim().parse::<i32>() {
                                 search::NULL_VERIFY_DEPTH.store(v, Ordering::Relaxed);
                             }
+                        }
+                        "x_seekfrom" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::SEEK_FROM.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_seekwon" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::SEEK_WON.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_seekkeep" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::SEEK_KEEP.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_seek" => {
+                            search::SEEK_SAC.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
+                        }
+                        "x_sacfloordeep" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::SAC_FLOOR_DEEP.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_egpieces" => {
+                            if let Ok(v) = value.trim().parse() {
+                                crate::nnue::EG_PIECES.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_owedkeep" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::OWED_KEEP.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_meant" => {
+                            search::MEANT.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
+                        }
+                        "x_pressby" => {
+                            if let Ok(v) = value.trim().parse() {
+                                search::PRESS_BY.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        "x_resume" => {
+                            search::RESUME_MAIN.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
+                        }
+                        "x_lineworth" => {
+                            search::LINE_WORTH.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
                         }
                         "x_zugz" => {
                             search::ZUGZWANG_GUARD.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
@@ -527,8 +574,9 @@ pub fn uci_loop() {
                 stop_and_join(&stop_flag, &mut search_thread);
                 ponder = None;
                 search::LAST_SCORE.store(0, Ordering::Relaxed);
-                    search::LAST_OBJ.store(0, Ordering::Relaxed);
+                search::LAST_OBJ.store(0, Ordering::Relaxed);
                 search::OWED_OFFERS.store(0, Ordering::Relaxed);
+                search::WORTH_LOG.lock().unwrap().clear();
                 prev_plies = 0;
                 board = Board::default();
                 history_hashes = vec![board.hash()];
@@ -554,6 +602,7 @@ pub fn uci_loop() {
                 history_hashes.push(board.hash());
                 // material (White's view) before each move, and who moved, for sacrifice tracking
                 let mut mat_hist = vec![sac_material(&board)];
+                let mut pts: Vec<i32> = vec![search::points(&board, cozy_chess::Color::White)];
                 let mut movers = Vec::new();
                 // the square each move captured on (None: not a capture), to tell a trade from a sacrifice
                 let mut caps: Vec<Option<cozy_chess::Square>> = Vec::new();
@@ -571,6 +620,7 @@ pub fn uci_loop() {
                                 board.play_unchecked(mv);
                                 history_hashes.push(board.hash());
                                 mat_hist.push(sac_material(&board));
+                                pts.push(search::points(&board, cozy_chess::Color::White));
                             }
                             _ => {
                                 out!("info string Illegal move in position: {}", mv_str);
@@ -579,9 +629,17 @@ pub fn uci_loop() {
                         }
                     }
                 }
-                let (sacs, last_sac) = count_sacrifices_ex(&mat_hist, &movers, &caps, &promos);
-                search::GAME_SACS[0].store(sacs[0], Ordering::Relaxed);
-                search::GAME_SACS[1].store(sacs[1], Ordering::Relaxed);
+                let (loose, last_sac) = count_sacrifices_ex(&mat_hist, &movers, &caps, &promos);
+                search::GAME_PLY.store(movers.len() as i32, Ordering::Relaxed);
+                let sacs = lasting_sacrifices(&pts, &movers, &search::WORTH_LOG.lock().unwrap());
+                let before = pts[pts.len().saturating_sub(3)];
+                search::SAC_BASE[0].store(before, Ordering::Relaxed);
+                search::SAC_BASE[1].store(-before, Ordering::Relaxed);
+                for side in 0..2 {
+                    search::REAL_SACS[side].store(sacs[side], Ordering::Relaxed);
+                    let by = if search::PRESS_BY.load(Ordering::Relaxed) == 0 { loose[side] } else { sacs[side] };
+                    search::GAME_SACS[side].store(by, Ordering::Relaxed);
+                }
                 for side in 0..2 {
                     // own moves since that side's latest sacrifice (1 = its previous move)
                     let ago = if last_sac[side] < 0 { 1000 } else { ((movers.len() as i64 - last_sac[side]) + 1) / 2 };
@@ -590,8 +648,9 @@ pub fn uci_loop() {
                 // a shorter game than last time means a new game: forget the old score
                 if movers.len() < prev_plies || movers.len() < 2 {
                     search::LAST_SCORE.store(0, Ordering::Relaxed);
-                    search::LAST_OBJ.store(0, Ordering::Relaxed);
+                search::LAST_OBJ.store(0, Ordering::Relaxed);
                     search::OWED_OFFERS.store(0, Ordering::Relaxed);
+                    search::WORTH_LOG.lock().unwrap().clear();
                 }
                 prev_plies = movers.len();
             }
@@ -988,6 +1047,40 @@ pub fn count_sacrifices_ex(mat_hist: &[i32], movers: &[cozy_chess::Color], caps:
         }
     }
     (sacs, last)
+}
+
+/// Has each side made a real sacrifice? Two points or more given up (the exchange, two pawns,
+/// a piece for a pawn) and still missing at the side's next three turns, by a side that was not
+/// already behind. The balance is measured from the lower of the last two turns, so the second
+/// half of a trade, or a piece grabbed on the way into one, is none. A sacrifice younger than
+/// three moves counts for the time being: when the material comes straight back, the game still
+/// owes one. `pts[k]` is the balance in points before move `k`.
+pub fn lasting_sacrifices(pts: &[i32], movers: &[cozy_chess::Color], worth: &[Option<i32>]) -> [i32; 2] {
+    // it was meant: seeing the capture that comes next, the engine still liked its position as
+    // well as a move earlier (within a pawn), or was still winning. A piece that is being lost
+    // anyway shows as a drop there.
+    let meant = |k: usize| !search::MEANT.load(Ordering::Relaxed) || match (worth.get(k).copied().flatten(), k.checked_sub(2).and_then(|j| worth.get(j).copied().flatten())) {
+        (Some(now), Some(before)) => now >= 200 || now >= before.min(800) - 100,
+        _ => true,
+    };
+    let mut out = [0; 2];
+    for side in [cozy_chess::Color::White, cozy_chess::Color::Black] {
+        let sign = if side == cozy_chess::Color::White { 1 } else { -1 };
+        let mut k = 0;
+        while k + 2 < pts.len() {
+            let mut base = pts[k] * sign;
+            if k >= 2 {
+                base = base.min(pts[k - 2] * sign);
+            }
+            let lasts = movers[k] == side && base >= -1 && [k + 2, k + 4, k + 6].iter().filter_map(|&j| pts.get(j)).all(|&x| x * sign - base <= -2);
+            if lasts && meant(k) {
+                out[side as usize] += 1;
+                k += 6;
+            }
+            k += 1;
+        }
+    }
+    out
 }
 
 fn stop_and_join(stop: &Arc<AtomicBool>, handle: &mut Option<std::thread::JoinHandle<()>>) {

@@ -29,7 +29,9 @@ pub static CONTEMPT: AtomicI32 = AtomicI32::new(50);
 /// Root bonus (centipawns) for moves that give up material. 0 = off.
 pub static SACRIFICE_BONUS: AtomicI32 = AtomicI32::new(300);
 /// A sacrifice only gets the bonus if its line scores at least this much.
-pub static SAC_FLOOR: AtomicI32 = AtomicI32::new(-310);
+pub static SAC_FLOOR: AtomicI32 = AtomicI32::new(-100);
+/// ...and at a long think, which can follow a sacrifice that does not look sound at first.
+pub static SAC_FLOOR_DEEP: AtomicI32 = AtomicI32::new(-100);
 pub static SKILL: AtomicI32 = AtomicI32::new(20);
 /// Evaluate with the NNUE (plus the personality layer) instead of the classical evaluation.
 pub static USE_NNUE: AtomicBool = AtomicBool::new(true);
@@ -678,7 +680,7 @@ impl SacParams {
     pub fn base() -> Self {
         SacParams {
             bonus: SACRIFICE_BONUS.load(Ordering::Relaxed),
-            floor: SAC_FLOOR.load(Ordering::Relaxed),
+            floor: if deep() { SAC_FLOOR_DEEP.load(Ordering::Relaxed) } else { SAC_FLOOR.load(Ordering::Relaxed) },
             units: SAC_FULL_UNITS.load(Ordering::Relaxed),
             any: false,
             chain: chain_bonus(),
@@ -742,6 +744,8 @@ pub static PRESSURE_STEP: AtomicI32 = AtomicI32::new(15);
 /// Winning without having sacrificed (own score at least this, 0 = off): every material
 /// sacrifice that keeps the line at or above WIN_SAC_FLOOR gets the full bonus, so a won
 /// game still has its sacrifice before it ends.
+/// Judge a line by its worth without any sacrifice bonus (floor, winning, decided).
+pub static LINE_WORTH: AtomicBool = AtomicBool::new(true);
 pub static WIN_SAC_AT: AtomicI32 = AtomicI32::new(400);
 /// Giving material back counts: see `sac_params_for`.
 pub static GIVE_BACK: AtomicBool = AtomicBool::new(true);
@@ -773,6 +777,43 @@ pub static NOSAC_CONTEMPT: AtomicI32 = AtomicI32::new(25);
 pub static NOSAC_REPEAT_CONTEMPT: AtomicI32 = AtomicI32::new(100);
 /// ...and a game that is won (a forced mate) or lost (being mated) without one gets it on the
 /// way out: see `owed_sacrifice`.
+pub static SEEK_SAC: AtomicBool = AtomicBool::new(true);
+/// The move it starts to look, what counts as won, and what has to be left of it (centipawns).
+/// Only in games that are clearly won: looking in level games too cost about 120 Elo.
+pub static SEEK_FROM: AtomicI32 = AtomicI32::new(12);
+pub static SEEK_WON: AtomicI32 = AtomicI32::new(400);
+pub static RESUME_MAIN: AtomicBool = AtomicBool::new(true);
+pub static OWED_KEEP: AtomicI32 = AtomicI32::new(400);
+/// Real sacrifices made in this game, by colour: material given up on purpose that stayed given
+/// up. A won game without one gets a look for one. (GAME_SACS goes by the looser, older count and
+/// sets the appetite: with the strict count there it kept on giving after losing a piece.)
+pub static REAL_SACS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+pub static PRESS_BY: AtomicI32 = AtomicI32::new(0);
+pub static MEANT: AtomicBool = AtomicBool::new(true);
+pub static SEEK_KEEP: AtomicI32 = AtomicI32::new(250);
+/// How many moves the game has seen (set by the UCI layer), and what the engine thought its
+/// position was worth when it moved, by that number: a sacrifice is one only when it was meant.
+pub static GAME_PLY: AtomicI32 = AtomicI32::new(0);
+pub static WORTH_LOG: std::sync::Mutex<Vec<Option<i32>>> = std::sync::Mutex::new(Vec::new());
+
+fn log_worth(worth: i32) {
+    let ply = GAME_PLY.load(Ordering::Relaxed).clamp(0, 2000) as usize;
+    let mut log = WORTH_LOG.lock().unwrap();
+    log.truncate(ply);
+    log.resize(ply, None);
+    log.push(Some(worth));
+}
+
+/// The balance in points a sacrifice is measured from, by colour (set by the UCI layer).
+pub static SAC_BASE: [AtomicI32; 2] = [AtomicI32::new(100), AtomicI32::new(100)];
+
+/// Material balance in points (1 3 3 5 9), as people count it.
+pub fn points(board: &Board, side: Color) -> i32 {
+    [(Piece::Pawn, 1), (Piece::Knight, 3), (Piece::Bishop, 3), (Piece::Rook, 5), (Piece::Queen, 9)]
+        .iter()
+        .map(|&(p, v)| v * (board.colored_pieces(side, p).len() as i32 - board.colored_pieces(!side, p).len() as i32))
+        .sum()
+}
 pub static OWED_SAC: AtomicBool = AtomicBool::new(true);
 /// How often this game a mate has been put off for a sacrifice (reset with a new game).
 pub static OWED_OFFERS: AtomicI32 = AtomicI32::new(0);
@@ -821,6 +862,8 @@ pub fn sac_params_ex(board: &Board, repeated: bool) -> SacParams {
         p.floor = p.floor.max(-100);
     }
     let moves = board.fullmove_number() as i32 - PRESSURE_START.load(Ordering::Relaxed);
+    // (what the position is worth, not what the search hoped to be paid in bonuses)
+    let last_score = if LINE_WORTH.load(Ordering::Relaxed) { last_obj } else { last_score };
     let last = last_score.abs();
     // a decided game ends soon (and a sacrifice costs little there): hurry
     // (a won game owes its sacrifice from +4 on: the quick wins were the games that ended without one)
@@ -951,6 +994,8 @@ pub static RESCUE_MAX: AtomicI32 = AtomicI32::new(4);
 /// Rescue look, first a short look at every giveaway (this share of the look's time, %), and
 /// the ones more than RESCUE_DROP below the main move are dropped.
 pub static RESCUE_QUICK_PCT: AtomicI32 = AtomicI32::new(0);
+/// A giveaway this far below the main search's own score is hopeless.
+pub static RESCUE_HOPELESS: AtomicI32 = AtomicI32::new(400);
 pub static RESCUE_DROP: AtomicI32 = AtomicI32::new(400);
 /// A Tal's-look candidate this far below the quick score (after a short look of its own) is
 /// hopeless: in a lost endgame it makes way for the rescue look.
@@ -1266,6 +1311,8 @@ pub struct Searcher {
     stack: [StackEntry; MAX_PLY + 4],
     pv: Box<[[Option<Move>; MAX_PLY + 1]; MAX_PLY + 1]>,
     pv_len: [usize; MAX_PLY + 1],
+    /// sacrifice bonuses along the best line from here: the line's real worth is its score less these
+    pv_sb: [i32; MAX_PLY + 1],
     pub hashes: Vec<u64>,
     root_color: Color,
     root_depth: i32,
@@ -1338,6 +1385,7 @@ impl Searcher {
             stack: [StackEntry { eval: EVAL_NONE, mv: None, cont: NO_CONT, excluded: None }; MAX_PLY + 4],
             pv: Box::new([[None; MAX_PLY + 1]; MAX_PLY + 1]),
             pv_len: [0; MAX_PLY + 1],
+            pv_sb: [0; MAX_PLY + 1],
             hashes: Vec::with_capacity(1024),
             root_color: Color::White,
             root_depth: 0,
@@ -1758,6 +1806,7 @@ impl Searcher {
         let pv_node = beta - alpha > 1;
         let root = ply == 0;
         self.pv_len[ply] = ply;
+        self.pv_sb[ply] = 0;
 
         let in_check = !board.checkers().is_empty();
         if in_check && ply < MAX_PLY - 8 {
@@ -2396,13 +2445,16 @@ impl Searcher {
                 draw_researches += 1;
                 score = -self.search(&child, new_depth, -wb, INF, ply + 1, false);
             }
+            // The bonuses for the sacrifices still to come in this line are no part of its worth:
+            // without this a line could sit two bonuses below the floor and still be paid for.
+            let later = if pv_node && score > wa && LINE_WORTH.load(Ordering::Relaxed) { self.pv_sb[ply + 1] } else { 0 };
             let mut sb_added = 0;
             if sb != 0 && score >= wb && score < self.sac.floor && deep() && !self.stop.load(Ordering::Relaxed) {
                 // The shifted window failed high, but below the floor the bonus does not apply:
                 // the score is only a bound, so it must not be used as the move's value. Search
                 // the move again with the true window.
                 score = -self.search(&child, new_depth, -beta, -alpha, ply + 1, false);
-            } else if sb != 0 && score >= self.sac.floor && score.abs() < MATE_BOUND {
+            } else if sb != 0 && score - later >= self.sac.floor && score.abs() < MATE_BOUND {
                 score += sb;
                 sb_added = sb;
             }
@@ -2427,11 +2479,12 @@ impl Searcher {
                 if score > alpha {
                     best_move = Some(m);
                     if root {
-                        self.root_best_sb = sb_added;
+                        self.root_best_sb = sb_added + if LINE_WORTH.load(Ordering::Relaxed) && pv_node { self.pv_sb[ply + 1] } else { 0 };
                         self.root_partial = Some((m, score));
                     }
                     if pv_node {
                         self.update_pv(ply, m);
+                        self.pv_sb[ply] = sb_added + self.pv_sb[ply + 1];
                     }
                     if score >= beta {
                         break;
@@ -2507,6 +2560,7 @@ impl Searcher {
     pub fn qsearch(&mut self, board: &Board, mut alpha: i32, beta: i32, ply: usize, qply: usize) -> i32 {
         if ply <= MAX_PLY {
             self.pv_len[ply] = ply;
+        self.pv_sb[ply] = 0;
         }
         self.nodes += 1;
         self.check_time();
@@ -2772,7 +2826,7 @@ fn sub_search_ex(tt: &Arc<TranspositionTable>, board: &Board, hist: &[u64], sac:
             break;
         }
         last = Some((sc, depth, t.root_pv()));
-        if sc.abs() >= MATE_BOUND {
+        if sc.abs() >= MATE_BOUND || (depth >= 14 && sc >= SUB_GOAL.with(|g| g.get())) {
             break;
         }
     }
@@ -2862,6 +2916,8 @@ fn rescue_one(s: &mut Searcher, _stop: &Arc<AtomicBool>, board: &Board, c: Move,
 }
 
 thread_local! {
+    /// A sub search stops early once its score reaches this (from depth 14 on).
+    static SUB_GOAL: std::cell::Cell<i32> = const { std::cell::Cell::new(i32::MAX) };
     /// The stop flag of the search running on this thread (set by search_position), so the
     /// separate searches it starts (forcing lines, Tal's look, rescue look) stop with it.
     static PARENT_STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = std::cell::RefCell::new(None);
@@ -2977,6 +3033,30 @@ fn prime_forcing_lines(board: &Board, hist: &[u64], tt: &Arc<TranspositionTable>
         }
     }
     targets.truncate(2);
+    // A checking sacrifice on the board right now comes first, with half of the time: when it
+    // turns a lost game round there is nothing left to prepare.
+    if trouble {
+        let mut all = Vec::new();
+        board.generate_moves(|mvs| {
+            all.extend(mvs);
+            false
+        });
+        let sacs = tal_candidates(board, &all);
+        if !sacs.is_empty() {
+            let goal = quick.0.max(0) + 200;
+            SUB_GOAL.with(|g| g.set(goal));
+            let own = sub_search(tt, board, hist, sac, left(start) / 2, sacs, MAX_PLY as i32 - 8);
+            SUB_GOAL.with(|g| g.set(i32::MAX));
+            if let Some((sc, d, pv)) = own {
+                if print_info && std::env::var("AGGRO_LOOKDBG").is_ok() {
+                    out!("info string sacrifice first: {} scores {} at depth {}", pv_string(board, &pv), sc, d);
+                }
+                if sc >= goal {
+                    return Some(quick.0);
+                }
+            }
+        }
+    }
     // 4. search them on their own, into the shared table
     let n = targets.len() as u32;
     for (i, (tb, th)) in targets.iter().enumerate() {
@@ -2990,13 +3070,24 @@ fn prime_forcing_lines(board: &Board, hist: &[u64], tt: &Arc<TranspositionTable>
             false
         });
         let sacs = tal_candidates(tb, &all);
-        let own = if sacs.is_empty() { None } else { sub_search(tt, tb, th, sac_params_for(tb), each / 2, sacs, MAX_PLY as i32 - 8) };
+        // (they get up to three quarters of the time, and stop as soon as they turn the game
+        // round: Plaskett's 3.Bc2+!! needs one second in some runs and five in others)
+        let own = if sacs.is_empty() {
+            None
+        } else {
+            SUB_GOAL.with(|g| g.set(quick.0.max(0) + 200));
+            let own = sub_search(tt, tb, th, sac_params_for(tb), each * 3 / 4, sacs, MAX_PLY as i32 - 8);
+            SUB_GOAL.with(|g| g.set(i32::MAX));
+            own
+        };
+        let solved = own.as_ref().map_or(false, |x| x.0 >= quick.0.max(0) + 200);
         if print_info && std::env::var("AGGRO_LOOKDBG").is_ok() {
             if let Some((sc, d, pv)) = &own {
                 out!("info string line's sacrifice: {} scores {} at depth {}", pv_string(tb, pv), sc, d);
             }
         }
-        let r = sub_search(tt, tb, th, sac_params_for(tb), each.saturating_sub(began.elapsed()), Vec::new(), MAX_PLY as i32 - 8);
+        let rest = each.saturating_sub(began.elapsed());
+        let r = sub_search(tt, tb, th, sac_params_for(tb), if solved { rest.min(each / 10) } else { rest }, Vec::new(), MAX_PLY as i32 - 8);
         if print_info {
             if let Some((sc, d, pv)) = r {
                 out!("info string forcing line: {} scores {} at depth {}", pv_string(tb, &pv), sc, d);
@@ -3183,6 +3274,7 @@ fn search_position_inner(
     let max_depth = limits.depth.unwrap_or(MAX_PLY as i32 - 8).clamp(1, MAX_PLY as i32 - 8);
     let nodes = Arc::new(AtomicU64::new(0));
     let in_game = !hist.is_empty();
+    crate::nnue::choose_net(board);
     let mut sac = sac_params_ex(board, hist.contains(&board.hash()));
     if hist.is_empty() {
         // a bare position (analysis, a test suite): no game to save from a draw
@@ -3206,6 +3298,23 @@ fn search_position_inner(
     } else {
         Vec::new()
     };
+    // A fixed time for each move and a won game that still owes its sacrifice: a quarter of the
+    // time is kept back for looking for one (with a clock the look simply runs a little over).
+    let seek_hard = limits.hard;
+    if in_game
+        && limits.hard.is_some()
+        && limits.soft == limits.hard
+        && SEEK_SAC.load(Ordering::Relaxed)
+        && skill >= 20
+        && sac.bonus > 0
+        && REAL_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
+        && board.fullmove_number() as i32 >= SEEK_FROM.load(Ordering::Relaxed)
+        && LAST_OBJ.load(Ordering::Relaxed) >= SEEK_WON.load(Ordering::Relaxed)
+        && LAST_OBJ.load(Ordering::Relaxed) < MATE_BOUND
+    {
+        limits.hard = limits.hard.map(|h| h * 3 / 4);
+        limits.soft = limits.hard;
+    }
     let full_hard = limits.hard;
     let full_soft = limits.soft;
     let look_pct = TAL_LOOK_PCT.load(Ordering::Relaxed).clamp(1, 50);
@@ -3337,6 +3446,7 @@ fn search_position_inner(
     let mut best_move = Some(ROOT_FILTER.lock().unwrap().first().copied().unwrap_or(root_moves[0]));
     let mut best_score = 0;
     let mut prev_best: Option<Move> = None;
+    let mut once_best: Vec<Move> = Vec::new();
     let mut stability = 0;
     let mut prev_score = 0;
     let mut done_depth = 0;
@@ -3372,6 +3482,9 @@ fn search_position_inner(
         let pv = s.root_pv();
         if let Some(&m) = pv.first() {
             best_move = Some(m);
+            if depth >= 10 && once_best.last() != Some(&m) {
+                once_best.push(m);
+            }
         }
         best_score = score;
         done_depth = depth;
@@ -3391,7 +3504,8 @@ fn search_position_inner(
                 "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} time {} pv {}",
                 depth,
                 s.seldepth,
-                format_score(score),
+                // what the line is worth: the sacrifice bonus picks moves, it is no advantage
+                format_score(if score.abs() < MATE_BOUND { score - s.root_best_sb } else { score }),
                 total_nodes,
                 (total_nodes as u128 * 1000 / ms) as u64,
                 tt.hashfull(),
@@ -3462,6 +3576,8 @@ fn search_position_inner(
         let _ = h.join();
     }
 
+    let resume_ok = RESUME_MAIN.load(Ordering::Relaxed) && num_threads == 1 && full_hard.is_some() && full_soft == full_hard && deep_mode;
+    let main_move = best_move;
     // ---- rescue look ----
     // (side by side, the looks can finish well before the hard limit when some find a mate
     // fast; the time left then must not go to the swindle, which would overrule them)
@@ -3475,7 +3591,9 @@ fn search_position_inner(
         // share: the rest is Tal's look's
         let hard = if tal_cands.is_empty() { full_hard.unwrap() } else { main_hard.or(full_hard).unwrap() };
         let min_depth = (done_depth - 4).min(16);
-        let cands: Vec<Move> = rescue_cands.iter().copied().filter(|&m| Some(m) != best_move).collect();
+        let mut cands: Vec<Move> = rescue_cands.iter().copied().filter(|&m| Some(m) != best_move).collect();
+        // the ones the main search itself preferred at some depth come first, the latest foremost
+        cands.sort_by_key(|m| std::cmp::Reverse(once_best.iter().rposition(|x| x == m).map_or(0, |i| i + 1)));
         // 1. a short look at each giveaway: the ones far below the main move are dropped
         let quick = hard.saturating_sub(start.elapsed()) * RESCUE_QUICK_PCT.load(Ordering::Relaxed).clamp(0, 50) as u32 / 100 / cands.len().max(1) as u32;
         let mut keep = Vec::new();
@@ -3537,6 +3655,8 @@ fn search_position_inner(
             } else {
                 Vec::new()
             };
+            let main_score = best_score;
+            let mut second: Option<(i32, Move, Arc<TranspositionTable>)> = None;
             for (i, &c) in order.iter().enumerate() {
                 let r = if num_threads > 1 {
                     par[i].take()
@@ -3546,8 +3666,23 @@ fn search_position_inner(
                     // like 1.Nc6!! bxc6 2.Nxg5 Rxg5+ 3.Kh8 shows only a ply or two deeper than
                     // an equal share reached at 30 s on one thread.
                     let left = hard.saturating_sub(start.elapsed());
-                    let each = if i == 0 { left / (2 * n - 1) } else { left / (n - i as u32) };
-                    rescue_one(&mut s, &stop, board, c, each, start)
+                    // (the one the main search itself preferred at some depth gets a double share
+                    // and is not given up early)
+                    let liked = i > 0 && once_best.contains(&c);
+                    let each = if i == 0 { left / (2 * n - 1) } else if liked { left * 2 / (n - i as u32 + 1) } else { left / (n - i as u32) };
+                    let tt = Arc::new(TranspositionTable::new(RESCUE_TT_MB.load(Ordering::Relaxed).clamp(1, 1024) as usize));
+                    let t0 = Instant::now();
+                    // a giveaway that is hopeless after a third of its time is given up, and
+                    // what it leaves goes to the others
+                    let short = sub_search(&tt, board, &s.hashes, s.sac, if i == 0 || liked { each } else { each / 3 }, vec![c], MAX_PLY as i32 - 8);
+                    let hopeless = !liked && short.as_ref().map_or(true, |x| x.1 < 12 || x.0 < main_score - RESCUE_HOPELESS.load(Ordering::Relaxed));
+                    let r = if i == 0 || hopeless || liked { short } else { sub_search(&tt, board, &s.hashes, s.sac, each.saturating_sub(t0.elapsed()), vec![c], MAX_PLY as i32 - 8).or(short) };
+                    if let (true, Some((sc, _, _))) = (i > 0 && !hopeless, &r) {
+                        if second.as_ref().map_or(true, |x| *sc > x.0) {
+                            second = Some((*sc, c, Arc::clone(&tt)));
+                        }
+                    }
+                    r
                 };
                 if let Some((sc, d, pv)) = r {
                     if print_info {
@@ -3565,13 +3700,37 @@ fn search_position_inner(
                         continue;
                     }
                     let bar = reference.unwrap_or(best_score);
-                    if (sc > bar + 30 && sc.abs() < MATE_BOUND) || sc >= MATE_BOUND {
+                    // (and never one far below what the main search found its own move worth)
+                    let sane = sc > main_score - RESCUE_HOPELESS.load(Ordering::Relaxed);
+                    if (sc > bar + 30 && sane && sc.abs() < MATE_BOUND) || sc >= MATE_BOUND {
                         best_move = Some(c);
                         best_score = sc;
                         reference = Some(sc);
                         *LAST_PV.lock().unwrap() = pv.clone();
                         if print_info {
                             out!("info depth {} score {} pv {}", d, format_score(sc), pv_string(board, &pv));
+                        }
+                    }
+                }
+            }
+            // Nothing better yet and time left over: the best of the giveaways goes on from
+            // where its look stopped (its table is still full). A fortress often shows only a
+            // ply or two deeper.
+            if let (true, Some((_, c, tt))) = (best_move == main_move && resume_ok, second) {
+                let left = hard.saturating_sub(start.elapsed());
+                if left >= hard / 12 {
+                    if let Some((sc, d, pv)) = sub_search(&tt, board, &s.hashes, s.sac, left, vec![c], MAX_PLY as i32 - 8) {
+                        if print_info {
+                            out!("info string rescue look, again: {} scores {} at depth {}", pv_string(board, &pv), sc, d);
+                        }
+                        let bar = reference.unwrap_or(best_score);
+                        if d >= min_depth && sc > bar + 30 && sc > main_score - RESCUE_HOPELESS.load(Ordering::Relaxed) {
+                            best_move = Some(c);
+                            best_score = sc;
+                            *LAST_PV.lock().unwrap() = pv.clone();
+                            if print_info {
+                                out!("info depth {} score {} pv {}", d, format_score(sc), pv_string(board, &pv));
+                            }
                         }
                     }
                 }
@@ -3888,7 +4047,11 @@ fn search_position_inner(
                     before = last.as_ref().map_or(-INF, |l: &(i32, i32, Vec<Move>)| l.0);
                     last = Some((sc, depth, t.root_pv()));
                     // hopeless: far below the best move even after a real search
-                    if depth >= 12 && sc < best_score - 900 && sc.abs() < MATE_BOUND && ci + 1 < cands.len() {
+                    // (with a fixed time the last one is given up too: the main search goes on)
+                    if depth >= 12 && sc < best_score - 900 && sc.abs() < MATE_BOUND && (ci + 1 < cands.len() || resume_ok) {
+                        break;
+                    }
+                    if depth >= 17 && sc < best_score - 600 && sc < -300 && best_score > -300 && sc.abs() < MATE_BOUND && resume_ok {
                         break;
                     }
                     if look_dbg {
@@ -3909,7 +4072,10 @@ fn search_position_inner(
                     // is often too rosy).
                     // A sacrifice searched about as deep as the main move only has to be as good
                     // (both scores are on the same scale): a tie goes to the sacrifice.
-                    let bar = if !is_try && d >= done_depth - 4 { best_score - 1 } else { best_score + 30 };
+                    // And when both win clearly, the sacrifice is what this engine plays: it may be
+                    // up to three quarters of a pawn behind the quiet win.
+                    let both_win = best_score >= 300 && sc >= 300;
+                    let bar = if !is_try && d >= done_depth - 4 { best_score - if both_win { 75 } else { 1 } } else { best_score + 30 };
                     let sound = !is_try || (d >= done_depth - 3 && d >= 12 && before > best_score + 30);
                     if sound && (sc > bar && d >= 10 && sc.abs() < MATE_BOUND || (sc >= MATE_BOUND && sc > best_score)) {
                         best_move = Some(cand);
@@ -3925,6 +4091,44 @@ fn search_position_inner(
         }
     }
 
+    // ---- time left over goes back to the main search ----
+    // The looks can end early (a sacrifice given up as hopeless, no quiet move worth a try).
+    // With a fixed time for the move there is nothing to save it for: the main search carries
+    // on from where it stopped, its table still full.
+    if resume_ok && best_move == main_move && best_score.abs() < MATE_BOUND && !gui_stop.load(Ordering::Relaxed) {
+        let h = full_hard.unwrap();
+        if h.saturating_sub(start.elapsed()) >= h / 20 {
+            s.stop = Arc::new(AtomicBool::new(false));
+            s.hard_limit = Some(h);
+            s.root_only.clear();
+            let mut depth = done_depth + 1;
+            while depth <= max_depth && best_score.abs() < MATE_BOUND {
+                s.root_depth = depth;
+                s.root_partial = None;
+                TAL_MODE.store(MATE_NET.load(Ordering::Relaxed) && best_score < TAL_MODE_BELOW.load(Ordering::Relaxed), Ordering::Relaxed);
+                let sc = aspiration(&mut s, board, depth, best_score);
+                let stopped = s.stop.load(Ordering::Relaxed);
+                let found = if stopped { s.root_partial.filter(|&(m, v)| Some(m) != best_move && v > best_score) } else { s.root_pv().first().map(|&m| (m, sc)) };
+                if let Some((m, v)) = found.filter(|&(m, _)| board.is_legal(m)) {
+                    best_move = Some(m);
+                    best_score = v;
+                    let pv = s.root_pv();
+                    let pv = if pv.first() == Some(&m) { pv } else { vec![m] };
+                    *LAST_PV.lock().unwrap() = pv.clone();
+                    if print_info {
+                        out!("info depth {} score {} time {} pv {}", depth, format_score(v), start.elapsed().as_millis(), pv_string(board, &pv));
+                    }
+                }
+                if stopped {
+                    break;
+                }
+                done_depth = depth;
+                depth += 1;
+            }
+            TAL_MODE.store(false, Ordering::Relaxed);
+        }
+    }
+
     if std::env::var("AGGRO_LOOKDBG").is_ok() && print_info {
         out!("info string mate probes {}", MATE_PROBES.swap(0, Ordering::Relaxed));
     }
@@ -3936,7 +4140,7 @@ fn search_position_inner(
             let mate_plies = MATE - best_score;
             // no sacrifice yet this game: a mating sacrifice may take a little longer, and it has
             // to be a real one (two pawns or more), so the game gets its sacrifice
-            let nosac = GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0;
+            let nosac = REAL_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0;
             let (slack, min_loss) = if nosac { (8, -200) } else { (4, -90) };
             if mate_plies <= 11 + (slack - 4) && see_ge(board, bm, min_loss) {
                 // "go mate N" asked for a mate in N moves: a prettier mate must not be longer
@@ -3989,10 +4193,123 @@ fn search_position_inner(
             }
         }
     }
+    // ---- the sacrifice this game still owes, while it is being played ----
+    // A game that is clearly won and has had no real sacrifice gets a look at every one there is
+    // on the board, each on its own and judged without any bonus. It is played when the material
+    // stays given up along the best line and the game stays clearly won.
+    let worth = if best_score.abs() < MATE_BOUND { best_score - s.root_best_sb } else { best_score };
+    if SEEK_SAC.load(Ordering::Relaxed)
+        && in_game
+        && skill >= 20
+        && sac.bonus > 0
+        && best_score.abs() < MATE_BOUND
+        && limits.hard.is_some()
+        && s.node_limit.is_none()
+        && limits.depth.is_none()
+        && limits.mate.is_none()
+        && ROOT_FILTER.lock().unwrap().is_empty()
+        && REAL_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
+        && board.fullmove_number() as i32 >= SEEK_FROM.load(Ordering::Relaxed)
+        && done_depth >= 6
+        && worth >= SEEK_WON.load(Ordering::Relaxed)
+    {
+        let stm = board.side_to_move();
+        let base = SAC_BASE[stm as usize].load(Ordering::Relaxed).min(points(board, stm));
+        let target = SEEK_KEEP.load(Ordering::Relaxed);
+        let left = seek_hard.map_or(Duration::ZERO, |h| h.saturating_sub(start.elapsed()));
+        let budget = (start.elapsed() * 2 / 5).min(left / 2).min(Duration::from_millis(1500));
+        if base >= -1 && budget >= Duration::from_millis(5) {
+            let real = |line: &[Move]| -> bool {
+                // the balance at our next three turns
+                let mut b = board.clone();
+                let mut turns = 0;
+                for (i, &m) in line.iter().enumerate() {
+                    if !b.is_legal(m) {
+                        break;
+                    }
+                    b.play_unchecked(m);
+                    if i % 2 == 1 {
+                        if points(&b, stm) - base > -2 {
+                            return false;
+                        }
+                        turns += 1;
+                        if turns == 3 {
+                            break;
+                        }
+                    }
+                }
+                turns >= 1
+            };
+            let already = best_move.map_or(false, |bm| {
+                let pv = LAST_PV.lock().unwrap().clone();
+                pv.first() == Some(&bm) && pv.len() >= 6 && real(&pv)
+            });
+            if !already {
+                s.stop = Arc::new(AtomicBool::new(false));
+                s.hard_limit = Some(start.elapsed() + budget);
+                let bonus = s.sac;
+                s.sac.bonus = 0;
+                let d = (done_depth - 2).clamp(5, 14);
+                let mut found: Option<(i32, Move)> = None;
+                'seek: for &m in &root_moves {
+                    let piece = board.piece_on(m.from).unwrap();
+                    if Some(m) == best_move || piece == Piece::King {
+                        continue;
+                    }
+                    let mut child = board.clone();
+                    child.play_unchecked(m);
+                    if child.status() != cozy_chess::GameStatus::Ongoing || (see_ge(board, m, -150) && hangs_material(&child) < 200) {
+                        continue;
+                    }
+                    s.hashes.push(board.hash());
+                    s.stack[0].mv = Some(m);
+                    s.stack[0].cont = pc12(stm, piece) * 64 + m.to as usize;
+                    let goal = found.map_or(target, |(f, _)| f);
+                    let mut sc = -INF;
+                    let mut line: Vec<Move> = vec![m];
+                    for dd in [d / 2, d] {
+                        s.root_depth = dd;
+                        sc = -s.search(&child, dd, -goal, -goal + 1, 1, false);
+                        if sc < goal || s.stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    if sc >= goal && !s.stop.load(Ordering::Relaxed) {
+                        // an exact score and the line that goes with it
+                        sc = -s.search(&child, d, -INF, -goal + 1, 1, false);
+                        line.extend((1..s.pv_len[1]).filter_map(|i| s.pv[1][i]));
+                    }
+                    s.hashes.pop();
+                    if s.stop.load(Ordering::Relaxed) {
+                        break 'seek;
+                    }
+                    if sc >= goal && (sc >= MATE_BOUND || real(&line)) && found.map_or(true, |(f, _)| sc > f) {
+                        found = Some((sc, m));
+                    }
+                }
+                s.sac = bonus;
+                if let Some((sc, m)) = found {
+                    if print_info {
+                        out!(
+                            "info string a sacrifice for this game: {} ({}) instead of {} ({})",
+                            crate::notation::show(board, m),
+                            sc,
+                            best_move.map_or(String::new(), |bm| crate::notation::show(board, bm)),
+                            worth
+                        );
+                        out!("info depth {} score {} pv {}", d, format_score(sc), crate::notation::show(board, m));
+                    }
+                    best_move = Some(m);
+                    best_score = sc;
+                    s.root_best_sb = 0;
+                }
+            }
+        }
+    }
     // ---- the sacrifice a decided game still owes ----
     // A forced mate in hand, or being mated, and no sacrifice yet in this game: the game is
     // over either way, so it gets its sacrifice on the way out. Winning, any move that gives
-    // up two pawns' worth or more and still wins outright (+10 at the least) will do: the mate
+    // up two pawns' worth or more and still wins (+4 at the least) will do: the mate
     // can wait a move. Being mated, one that does not bring the mate any closer.
     if OWED_SAC.load(Ordering::Relaxed)
         && in_game
@@ -4005,7 +4322,7 @@ fn search_position_inner(
         && limits.depth.is_none()
         && limits.mate.is_none()
         && ROOT_FILTER.lock().unwrap().is_empty()
-        && GAME_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
+        && REAL_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
         && best_move.map_or(false, |bm| see_ge(board, bm, -200))
     {
         let bm = best_move.unwrap();
@@ -4015,7 +4332,7 @@ fn search_position_inner(
             s.stop = Arc::new(AtomicBool::new(false));
             s.hard_limit = Some(start.elapsed() + budget);
             let mate_plies = MATE - best_score.abs();
-            let (target, d) = if winning { (1000, (done_depth - 4).clamp(6, 16)) } else { (best_score, (mate_plies + 1).clamp(2, 24)) };
+            let (target, d) = if winning { (OWED_KEEP.load(Ordering::Relaxed), (done_depth - 4).clamp(6, 16)) } else { (best_score, (mate_plies + 1).clamp(2, 24)) };
             s.root_depth = d;
             let stm = board.side_to_move();
             let mut owed: Option<(i32, Move)> = None;
@@ -4117,6 +4434,9 @@ fn search_position_inner(
     LAST_SIDE.store(board.side_to_move() as i32, Ordering::Relaxed);
     LAST_SCORE.store(best_score, Ordering::Relaxed);
     LAST_OBJ.store(if best_score.abs() < MATE_BOUND { best_score - s.root_best_sb } else { best_score }, Ordering::Relaxed);
+    if in_game {
+        log_worth(LAST_OBJ.load(Ordering::Relaxed));
+    }
     if KEEP_HISTORY.load(Ordering::Relaxed) {
         let Searcher { history, cont_hist, capt_hist, counter, corr_hist, .. } = s;
         *LEARNED.lock().unwrap() = Some(Learned { history, cont_hist, capt_hist, counter, corr_hist });

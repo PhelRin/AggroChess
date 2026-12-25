@@ -5,12 +5,25 @@
 //! `src/datagen.rs` in the engine for the record format).
 //!
 //! train <out.nnue> <epochs> <lr> <wdl> <file>...   train and write a quantised net
+//! STATE=<file> SECS=<n>: stop after n seconds and carry on from there at the next run
 //! eval  <net.nnue> <fen>                            quantised evaluation of a position
 
 use std::io::{Read, Write};
 
 const INPUTS: usize = 768;
-const H: usize = 256;
+/// Hidden size: 256 unless the trainer is built with NET_H set (NET_H=512 cargo build ...).
+const H: usize = match option_env!("NET_H") {
+    Some(v) => {
+        let b = v.as_bytes();
+        let (mut i, mut n) = (0, 0);
+        while i < b.len() {
+            n = n * 10 + (b[i] - b'0') as usize;
+            i += 1;
+        }
+        n
+    }
+    None => 256,
+};
 const BUCKETS: usize = 8;
 const SCALE: f32 = 400.0;
 const QA: i32 = 255;
@@ -391,14 +404,58 @@ fn train(args: &[String]) {
     let total_steps = steps_per_epoch * epochs;
     let mut step = 0usize;
     let start = std::time::Instant::now();
+    let state = std::env::var("STATE").ok();
+    let secs: u64 = std::env::var("SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
+    let mut epoch_loss = 0f64;
+    if let Some(st) = state.as_ref().filter(|p| std::path::Path::new(p.as_str()).exists()) {
+        let mut v = Vec::new();
+        std::fs::File::open(st).unwrap().read_to_end(&mut v).unwrap();
+        step = u64::from_le_bytes(v[0..8].try_into().unwrap()) as usize;
+        epoch_loss = f64::from_le_bytes(v[8..16].try_into().unwrap());
+        adam.t = step as i32;
+        let mut off = 16;
+        for part in [&mut net, &mut adam.m, &mut adam.v] {
+            for p in part.params_mut() {
+                for x in p.iter_mut() {
+                    *x = f32::from_le_bytes(v[off..off + 4].try_into().unwrap());
+                    off += 4;
+                }
+            }
+        }
+        eprintln!("carrying on at step {} of {}", step, total_steps);
+    }
+    let save_state = |net: &Net, adam: &Adam, step: usize, loss: f64| {
+        let Some(st) = &state else { return };
+        let mut v = Vec::new();
+        v.extend_from_slice(&(step as u64).to_le_bytes());
+        v.extend_from_slice(&loss.to_le_bytes());
+        for part in [net, &adam.m, &adam.v] {
+            for p in [&part.ft_w, &part.ft_b, &part.out_w, &part.out_b] {
+                for x in p.iter() {
+                    v.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+        }
+        let tmp = format!("{}.tmp", st);
+        std::fs::write(&tmp, &v).unwrap();
+        std::fs::rename(&tmp, st).unwrap();
+    };
 
-    for epoch in 0..epochs {
+    let mut base = train_idx.clone();
+    for epoch in step / steps_per_epoch..epochs {
+        // each epoch's order depends on its number alone, so a run can stop and carry on
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(epoch as u64 + 1) | 1);
+        train_idx.copy_from_slice(&base);
         for i in (1..train_idx.len()).rev() {
             let j = (rng.next() % (i as u64 + 1)) as usize;
             train_idx.swap(i, j);
         }
-        let mut epoch_loss = 0f64;
-        for b in 0..steps_per_epoch {
+        for b in step % steps_per_epoch..steps_per_epoch {
+            if start.elapsed().as_secs() >= secs {
+                save_state(&net, &adam, step, epoch_loss);
+                eprintln!("stopped at step {} of {}", step, total_steps);
+                return;
+            }
             // cosine decay down to 1% of the start rate
             let progress = step as f32 / total_steps as f32;
             let lr = lr0 * (0.01 + 0.99 * 0.5 * (1.0 + (std::f32::consts::PI * progress).cos()));
@@ -469,9 +526,13 @@ fn train(args: &[String]) {
             vl / val.len() as f64,
             start.elapsed().as_secs_f64()
         );
+        epoch_loss = 0.0;
         write_quantised(&net, out);
         save_float(&net, &format!("{}.f32", out));
+        save_state(&net, &adam, step, 0.0);
     }
+    base.clear();
+    eprintln!("training finished");
 }
 
 // ---- quantised inference (must match the engine) ----

@@ -278,10 +278,10 @@ fn hash_option_sets_the_table_size() {
         e.wait_for("readyok", Duration::from_secs(10)).unwrap();
         e.send("ucinewgame");
         e.send(&format!("position fen {}", MIDDLEGAME));
-        e.send("go depth 12");
+        e.send("go depth 14");
         hashfull(&e.wait_for("bestmove", Duration::from_secs(30)).unwrap())
     };
-    // 128 MB hardly fills in a depth-12 search; 1 MB is full
+    // 128 MB hardly fills in a depth-14 search; 1 MB is full
     let default = search(&mut e);
     e.send("setoption name Hash value 1");
     let small = search(&mut e);

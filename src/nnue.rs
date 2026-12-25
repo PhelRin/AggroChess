@@ -11,7 +11,19 @@
 use cozy_chess::{Board, Color, Move, Piece, Square};
 use std::sync::OnceLock;
 
-pub const H: usize = 256;
+/// Hidden size; NET_H at build time gives an engine for a net of another size (development).
+pub const H: usize = match option_env!("NET_H") {
+    Some(v) => {
+        let b = v.as_bytes();
+        let (mut i, mut n) = (0, 0);
+        while i < b.len() {
+            n = n * 10 + (b[i] - b'0') as usize;
+            i += 1;
+        }
+        n
+    }
+    None => 256,
+};
 const INPUTS: usize = 768;
 const BUCKETS: usize = 8;
 const SCALE: i32 = 400;
@@ -55,7 +67,7 @@ fn ocb_net() -> &'static Net {
 /// Is this an ending the second net is for?
 #[inline]
 pub fn is_ocb(board: &Board) -> bool {
-    OCB_NET_ON.load(std::sync::atomic::Ordering::Relaxed) && crate::eval::ocb_scale(board).is_some() && crate::eval::buried_bishop(board)
+    H == 256 && OCB_NET_ON.load(std::sync::atomic::Ordering::Relaxed) && crate::eval::ocb_scale(board).is_some() && crate::eval::buried_bishop(board)
 }
 
 /// The second net's verdict (side to move's view). Worked out from scratch: these endings
@@ -84,8 +96,26 @@ fn parse(v: &[u8]) -> Net {
     Net { ft_w, ft_b, out_w, out_b }
 }
 
+/// The endgame net: searches that start with few pieces on the board (EG_PIECES or fewer) use
+/// this one throughout. It is the net of versions 4 and 5. The newer main net has seen fifteen
+/// times the games and judges middlegames far better, but it is less sure of the fortresses and
+/// queen-against-rook endings that studies are made of.
+static EG_BYTES: &[u8] = include_bytes!("../aggro-eg.nnue");
+static EG: OnceLock<Net> = OnceLock::new();
+static EG_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static EG_PIECES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(16);
+
+/// Called at the start of every search, before anything is evaluated.
+pub fn choose_net(root: &Board) {
+    let few = H == 256 && root.occupied().len() as i32 <= EG_PIECES.load(std::sync::atomic::Ordering::Relaxed);
+    EG_ON.store(few, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[inline]
 pub fn net() -> &'static Net {
+    if EG_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return EG.get_or_init(|| parse(EG_BYTES));
+    }
     NET.get_or_init(|| match std::env::var("AGGRO_NET") {
         Ok(f) => parse(&std::fs::read(f).expect("AGGRO_NET file")),
         Err(_) => parse(NET_BYTES),
