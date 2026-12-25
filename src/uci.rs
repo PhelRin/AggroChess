@@ -306,6 +306,9 @@ pub fn uci_loop() {
                                 search::PRESS_BY.store(v, Ordering::Relaxed);
                             }
                         }
+                        "x_resume" => {
+                            search::RESUME_MAIN.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
+                        }
                         "x_lineworth" => {
                             search::LINE_WORTH.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
                         }

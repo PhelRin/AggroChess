@@ -782,6 +782,7 @@ pub static SEEK_SAC: AtomicBool = AtomicBool::new(true);
 /// Only in games that are clearly won: looking in level games too cost about 120 Elo.
 pub static SEEK_FROM: AtomicI32 = AtomicI32::new(12);
 pub static SEEK_WON: AtomicI32 = AtomicI32::new(400);
+pub static RESUME_MAIN: AtomicBool = AtomicBool::new(true);
 pub static OWED_KEEP: AtomicI32 = AtomicI32::new(400);
 /// Real sacrifices made in this game, by colour: material given up on purpose that stayed given
 /// up. A won game without one gets a look for one. (GAME_SACS goes by the looser, older count and
@@ -3389,6 +3390,7 @@ fn search_position_inner(
     let mut best_move = Some(ROOT_FILTER.lock().unwrap().first().copied().unwrap_or(root_moves[0]));
     let mut best_score = 0;
     let mut prev_best: Option<Move> = None;
+    let mut once_best: Vec<Move> = Vec::new();
     let mut stability = 0;
     let mut prev_score = 0;
     let mut done_depth = 0;
@@ -3424,6 +3426,9 @@ fn search_position_inner(
         let pv = s.root_pv();
         if let Some(&m) = pv.first() {
             best_move = Some(m);
+            if depth >= 10 && once_best.last() != Some(&m) {
+                once_best.push(m);
+            }
         }
         best_score = score;
         done_depth = depth;
@@ -3528,7 +3533,9 @@ fn search_position_inner(
         // share: the rest is Tal's look's
         let hard = if tal_cands.is_empty() { full_hard.unwrap() } else { main_hard.or(full_hard).unwrap() };
         let min_depth = (done_depth - 4).min(16);
-        let cands: Vec<Move> = rescue_cands.iter().copied().filter(|&m| Some(m) != best_move).collect();
+        let mut cands: Vec<Move> = rescue_cands.iter().copied().filter(|&m| Some(m) != best_move).collect();
+        // the ones the main search itself preferred at some depth come first, the latest foremost
+        cands.sort_by_key(|m| std::cmp::Reverse(once_best.iter().rposition(|x| x == m).map_or(0, |i| i + 1)));
         // 1. a short look at each giveaway: the ones far below the main move are dropped
         let quick = hard.saturating_sub(start.elapsed()) * RESCUE_QUICK_PCT.load(Ordering::Relaxed).clamp(0, 50) as u32 / 100 / cands.len().max(1) as u32;
         let mut keep = Vec::new();
@@ -3632,6 +3639,8 @@ fn search_position_inner(
         }
     }
 
+    let resume_ok = RESUME_MAIN.load(Ordering::Relaxed) && num_threads == 1 && full_hard.is_some() && full_soft == full_hard && deep_mode;
+    let main_move = best_move;
     // ---- Tal's look ----
     // (with a fixed time for the move the look also runs without a sacrifice to look at: the
     // main search stops early when its move is stable, and the quiet tries get what is left)
@@ -3941,7 +3950,11 @@ fn search_position_inner(
                     before = last.as_ref().map_or(-INF, |l: &(i32, i32, Vec<Move>)| l.0);
                     last = Some((sc, depth, t.root_pv()));
                     // hopeless: far below the best move even after a real search
-                    if depth >= 12 && sc < best_score - 900 && sc.abs() < MATE_BOUND && ci + 1 < cands.len() {
+                    // (with a fixed time the last one is given up too: the main search goes on)
+                    if depth >= 12 && sc < best_score - 900 && sc.abs() < MATE_BOUND && (ci + 1 < cands.len() || resume_ok) {
+                        break;
+                    }
+                    if depth >= 17 && sc < best_score - 600 && sc < -300 && best_score > -300 && sc.abs() < MATE_BOUND && resume_ok {
                         break;
                     }
                     if look_dbg {
@@ -3974,6 +3987,43 @@ fn search_position_inner(
                     }
                 }
                 ci += 1;
+            }
+        }
+    }
+
+    // ---- time left over goes back to the main search ----
+    // The looks can end early (a sacrifice given up as hopeless, no quiet move worth a try).
+    // With a fixed time for the move there is nothing to save it for: the main search carries
+    // on from where it stopped, its table still full.
+    if resume_ok && best_move == main_move && best_score.abs() < MATE_BOUND && !gui_stop.load(Ordering::Relaxed) {
+        let h = full_hard.unwrap();
+        if h.saturating_sub(start.elapsed()) >= h / 20 {
+            TAL_MODE.store(false, Ordering::Relaxed);
+            s.stop = Arc::new(AtomicBool::new(false));
+            s.hard_limit = Some(h);
+            s.root_only.clear();
+            let mut depth = done_depth + 1;
+            while depth <= max_depth && best_score.abs() < MATE_BOUND {
+                s.root_depth = depth;
+                s.root_partial = None;
+                let sc = aspiration(&mut s, board, depth, best_score);
+                let stopped = s.stop.load(Ordering::Relaxed);
+                let found = if stopped { s.root_partial.filter(|&(m, v)| Some(m) != best_move && v > best_score) } else { s.root_pv().first().map(|&m| (m, sc)) };
+                if let Some((m, v)) = found.filter(|&(m, _)| board.is_legal(m)) {
+                    best_move = Some(m);
+                    best_score = v;
+                    let pv = s.root_pv();
+                    let pv = if pv.first() == Some(&m) { pv } else { vec![m] };
+                    *LAST_PV.lock().unwrap() = pv.clone();
+                    if print_info {
+                        out!("info depth {} score {} time {} pv {}", depth, format_score(v), start.elapsed().as_millis(), pv_string(board, &pv));
+                    }
+                }
+                if stopped {
+                    break;
+                }
+                done_depth = depth;
+                depth += 1;
             }
         }
     }
