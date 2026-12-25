@@ -3298,6 +3298,23 @@ fn search_position_inner(
     } else {
         Vec::new()
     };
+    // A fixed time for each move and a won game that still owes its sacrifice: a quarter of the
+    // time is kept back for looking for one (with a clock the look simply runs a little over).
+    let seek_hard = limits.hard;
+    if in_game
+        && limits.hard.is_some()
+        && limits.soft == limits.hard
+        && SEEK_SAC.load(Ordering::Relaxed)
+        && skill >= 20
+        && sac.bonus > 0
+        && REAL_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
+        && board.fullmove_number() as i32 >= SEEK_FROM.load(Ordering::Relaxed)
+        && LAST_OBJ.load(Ordering::Relaxed) >= SEEK_WON.load(Ordering::Relaxed)
+        && LAST_OBJ.load(Ordering::Relaxed) < MATE_BOUND
+    {
+        limits.hard = limits.hard.map(|h| h * 3 / 4);
+        limits.soft = limits.hard;
+    }
     let full_hard = limits.hard;
     let full_soft = limits.soft;
     let look_pct = TAL_LOOK_PCT.load(Ordering::Relaxed).clamp(1, 50);
@@ -4199,7 +4216,7 @@ fn search_position_inner(
         let stm = board.side_to_move();
         let base = SAC_BASE[stm as usize].load(Ordering::Relaxed).min(points(board, stm));
         let target = SEEK_KEEP.load(Ordering::Relaxed);
-        let left = limits.hard.map_or(Duration::ZERO, |h| h.saturating_sub(start.elapsed()));
+        let left = seek_hard.map_or(Duration::ZERO, |h| h.saturating_sub(start.elapsed()));
         let budget = (start.elapsed() * 2 / 5).min(left / 2).min(Duration::from_millis(1500));
         if base >= -1 && budget >= Duration::from_millis(5) {
             let real = |line: &[Move]| -> bool {

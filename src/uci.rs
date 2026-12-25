@@ -574,8 +574,9 @@ pub fn uci_loop() {
                 stop_and_join(&stop_flag, &mut search_thread);
                 ponder = None;
                 search::LAST_SCORE.store(0, Ordering::Relaxed);
-                    search::LAST_OBJ.store(0, Ordering::Relaxed);
+                search::LAST_OBJ.store(0, Ordering::Relaxed);
                 search::OWED_OFFERS.store(0, Ordering::Relaxed);
+                search::WORTH_LOG.lock().unwrap().clear();
                 prev_plies = 0;
                 board = Board::default();
                 history_hashes = vec![board.hash()];
@@ -647,8 +648,9 @@ pub fn uci_loop() {
                 // a shorter game than last time means a new game: forget the old score
                 if movers.len() < prev_plies || movers.len() < 2 {
                     search::LAST_SCORE.store(0, Ordering::Relaxed);
-                    search::LAST_OBJ.store(0, Ordering::Relaxed);
+                search::LAST_OBJ.store(0, Ordering::Relaxed);
                     search::OWED_OFFERS.store(0, Ordering::Relaxed);
+                    search::WORTH_LOG.lock().unwrap().clear();
                 }
                 prev_plies = movers.len();
             }

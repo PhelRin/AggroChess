@@ -31,3 +31,18 @@ All in very fast games, so slower ones may differ:
 | Stockfish 19 at 2600 | 7 wins, 2 draws, 40 losses | 14 wins, 9 draws, 30 losses |
 
 Head to head at 3+0.03, 5.2 beat 5.1 by 225 to 182 with 74 draws (+31 Elo, give or take 27).
+
+These games were played with very little time on one thread. The Android app has been built and its engine tested, but it has not been tried on a real phone.
+
+## Downloads
+
+| File | For |
+|---|---|
+| `aggro_chess.exe` | AggroChess for Windows |
+| `aggro_chess-linux-x86_64` | AggroChess for Linux |
+| `aggro_variants.exe` | AggroChess Variants 1.0 for Windows (unchanged) |
+| `aggro_variants-linux-x86_64` | AggroChess Variants 1.0 for Linux (unchanged) |
+| `AggroChess-5.2.0.apk` | The Android app, with the 5.2 engine |
+| `AggroChess-5.2.0-wasm.zip` | WebAssembly build for web projects |
+
+The Linux build of AggroChess needs glibc 2.34 or newer. AggroChess Variants needs a processor from about 2009 or later. SHA-256 checksums are in `SHA256SUMS.txt`.

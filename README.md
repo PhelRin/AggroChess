@@ -24,6 +24,8 @@ A won game should not end without one:
 
 What counts as a real sacrifice: two points or more (the exchange, two pawns, a piece for a pawn) given up on purpose, and still missing three moves later or when the game is won. The second half of a trade does not count, and neither does a piece that was being lost anyway.
 
+It keeps a quarter of its time for this when the program gives it a fixed time per move.
+
 By that strict count, in very fast test games (3+0.03), 219 of its 225 wins against version 5.1 had a real sacrifice (5.1: 119 of its 182 wins). Against Stockfish 19 limited to 1400, 1800, 2200 and 2600 (5+0.05) it was 118 of 130 wins. Counting lost and drawn games too, it is about four games in five.
 
 ### It plays the famous sacrifices
