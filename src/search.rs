@@ -994,6 +994,8 @@ pub static RESCUE_MAX: AtomicI32 = AtomicI32::new(4);
 /// Rescue look, first a short look at every giveaway (this share of the look's time, %), and
 /// the ones more than RESCUE_DROP below the main move are dropped.
 pub static RESCUE_QUICK_PCT: AtomicI32 = AtomicI32::new(0);
+/// A giveaway this far below the main search's own score is hopeless.
+pub static RESCUE_HOPELESS: AtomicI32 = AtomicI32::new(400);
 pub static RESCUE_DROP: AtomicI32 = AtomicI32::new(400);
 /// A Tal's-look candidate this far below the quick score (after a short look of its own) is
 /// hopeless: in a lost endgame it makes way for the rescue look.
@@ -2824,7 +2826,7 @@ fn sub_search_ex(tt: &Arc<TranspositionTable>, board: &Board, hist: &[u64], sac:
             break;
         }
         last = Some((sc, depth, t.root_pv()));
-        if sc.abs() >= MATE_BOUND {
+        if sc.abs() >= MATE_BOUND || (depth >= 14 && sc >= SUB_GOAL.with(|g| g.get())) {
             break;
         }
     }
@@ -2914,6 +2916,8 @@ fn rescue_one(s: &mut Searcher, _stop: &Arc<AtomicBool>, board: &Board, c: Move,
 }
 
 thread_local! {
+    /// A sub search stops early once its score reaches this (from depth 14 on).
+    static SUB_GOAL: std::cell::Cell<i32> = const { std::cell::Cell::new(i32::MAX) };
     /// The stop flag of the search running on this thread (set by search_position), so the
     /// separate searches it starts (forcing lines, Tal's look, rescue look) stop with it.
     static PARENT_STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = std::cell::RefCell::new(None);
@@ -3029,6 +3033,30 @@ fn prime_forcing_lines(board: &Board, hist: &[u64], tt: &Arc<TranspositionTable>
         }
     }
     targets.truncate(2);
+    // A checking sacrifice on the board right now comes first, with half of the time: when it
+    // turns a lost game round there is nothing left to prepare.
+    if trouble {
+        let mut all = Vec::new();
+        board.generate_moves(|mvs| {
+            all.extend(mvs);
+            false
+        });
+        let sacs = tal_candidates(board, &all);
+        if !sacs.is_empty() {
+            let goal = quick.0.max(0) + 200;
+            SUB_GOAL.with(|g| g.set(goal));
+            let own = sub_search(tt, board, hist, sac, left(start) / 2, sacs, MAX_PLY as i32 - 8);
+            SUB_GOAL.with(|g| g.set(i32::MAX));
+            if let Some((sc, d, pv)) = own {
+                if print_info && std::env::var("AGGRO_LOOKDBG").is_ok() {
+                    out!("info string sacrifice first: {} scores {} at depth {}", pv_string(board, &pv), sc, d);
+                }
+                if sc >= goal {
+                    return Some(quick.0);
+                }
+            }
+        }
+    }
     // 4. search them on their own, into the shared table
     let n = targets.len() as u32;
     for (i, (tb, th)) in targets.iter().enumerate() {
@@ -3042,13 +3070,24 @@ fn prime_forcing_lines(board: &Board, hist: &[u64], tt: &Arc<TranspositionTable>
             false
         });
         let sacs = tal_candidates(tb, &all);
-        let own = if sacs.is_empty() { None } else { sub_search(tt, tb, th, sac_params_for(tb), each / 2, sacs, MAX_PLY as i32 - 8) };
+        // (they get up to three quarters of the time, and stop as soon as they turn the game
+        // round: Plaskett's 3.Bc2+!! needs one second in some runs and five in others)
+        let own = if sacs.is_empty() {
+            None
+        } else {
+            SUB_GOAL.with(|g| g.set(quick.0.max(0) + 200));
+            let own = sub_search(tt, tb, th, sac_params_for(tb), each * 3 / 4, sacs, MAX_PLY as i32 - 8);
+            SUB_GOAL.with(|g| g.set(i32::MAX));
+            own
+        };
+        let solved = own.as_ref().map_or(false, |x| x.0 >= quick.0.max(0) + 200);
         if print_info && std::env::var("AGGRO_LOOKDBG").is_ok() {
             if let Some((sc, d, pv)) = &own {
                 out!("info string line's sacrifice: {} scores {} at depth {}", pv_string(tb, pv), sc, d);
             }
         }
-        let r = sub_search(tt, tb, th, sac_params_for(tb), each.saturating_sub(began.elapsed()), Vec::new(), MAX_PLY as i32 - 8);
+        let rest = each.saturating_sub(began.elapsed());
+        let r = sub_search(tt, tb, th, sac_params_for(tb), if solved { rest.min(each / 10) } else { rest }, Vec::new(), MAX_PLY as i32 - 8);
         if print_info {
             if let Some((sc, d, pv)) = r {
                 out!("info string forcing line: {} scores {} at depth {}", pv_string(tb, &pv), sc, d);
@@ -3520,6 +3559,8 @@ fn search_position_inner(
         let _ = h.join();
     }
 
+    let resume_ok = RESUME_MAIN.load(Ordering::Relaxed) && num_threads == 1 && full_hard.is_some() && full_soft == full_hard && deep_mode;
+    let main_move = best_move;
     // ---- rescue look ----
     // (side by side, the looks can finish well before the hard limit when some find a mate
     // fast; the time left then must not go to the swindle, which would overrule them)
@@ -3597,6 +3638,8 @@ fn search_position_inner(
             } else {
                 Vec::new()
             };
+            let main_score = best_score;
+            let mut second: Option<(i32, Move, Arc<TranspositionTable>)> = None;
             for (i, &c) in order.iter().enumerate() {
                 let r = if num_threads > 1 {
                     par[i].take()
@@ -3606,8 +3649,23 @@ fn search_position_inner(
                     // like 1.Nc6!! bxc6 2.Nxg5 Rxg5+ 3.Kh8 shows only a ply or two deeper than
                     // an equal share reached at 30 s on one thread.
                     let left = hard.saturating_sub(start.elapsed());
-                    let each = if i == 0 { left / (2 * n - 1) } else { left / (n - i as u32) };
-                    rescue_one(&mut s, &stop, board, c, each, start)
+                    // (the one the main search itself preferred at some depth gets a double share
+                    // and is not given up early)
+                    let liked = i > 0 && once_best.contains(&c);
+                    let each = if i == 0 { left / (2 * n - 1) } else if liked { left * 2 / (n - i as u32 + 1) } else { left / (n - i as u32) };
+                    let tt = Arc::new(TranspositionTable::new(RESCUE_TT_MB.load(Ordering::Relaxed).clamp(1, 1024) as usize));
+                    let t0 = Instant::now();
+                    // a giveaway that is hopeless after a third of its time is given up, and
+                    // what it leaves goes to the others
+                    let short = sub_search(&tt, board, &s.hashes, s.sac, if i == 0 || liked { each } else { each / 3 }, vec![c], MAX_PLY as i32 - 8);
+                    let hopeless = !liked && short.as_ref().map_or(true, |x| x.1 < 12 || x.0 < main_score - RESCUE_HOPELESS.load(Ordering::Relaxed));
+                    let r = if i == 0 || hopeless || liked { short } else { sub_search(&tt, board, &s.hashes, s.sac, each.saturating_sub(t0.elapsed()), vec![c], MAX_PLY as i32 - 8).or(short) };
+                    if let (true, Some((sc, _, _))) = (i > 0 && !hopeless, &r) {
+                        if second.as_ref().map_or(true, |x| *sc > x.0) {
+                            second = Some((*sc, c, Arc::clone(&tt)));
+                        }
+                    }
+                    r
                 };
                 if let Some((sc, d, pv)) = r {
                     if print_info {
@@ -3625,7 +3683,9 @@ fn search_position_inner(
                         continue;
                     }
                     let bar = reference.unwrap_or(best_score);
-                    if (sc > bar + 30 && sc.abs() < MATE_BOUND) || sc >= MATE_BOUND {
+                    // (and never one far below what the main search found its own move worth)
+                    let sane = sc > main_score - RESCUE_HOPELESS.load(Ordering::Relaxed);
+                    if (sc > bar + 30 && sane && sc.abs() < MATE_BOUND) || sc >= MATE_BOUND {
                         best_move = Some(c);
                         best_score = sc;
                         reference = Some(sc);
@@ -3636,11 +3696,31 @@ fn search_position_inner(
                     }
                 }
             }
+            // Nothing better yet and time left over: the best of the giveaways goes on from
+            // where its look stopped (its table is still full). A fortress often shows only a
+            // ply or two deeper.
+            if let (true, Some((_, c, tt))) = (best_move == main_move && resume_ok, second) {
+                let left = hard.saturating_sub(start.elapsed());
+                if left >= hard / 12 {
+                    if let Some((sc, d, pv)) = sub_search(&tt, board, &s.hashes, s.sac, left, vec![c], MAX_PLY as i32 - 8) {
+                        if print_info {
+                            out!("info string rescue look, again: {} scores {} at depth {}", pv_string(board, &pv), sc, d);
+                        }
+                        let bar = reference.unwrap_or(best_score);
+                        if d >= min_depth && sc > bar + 30 && sc > main_score - RESCUE_HOPELESS.load(Ordering::Relaxed) {
+                            best_move = Some(c);
+                            best_score = sc;
+                            *LAST_PV.lock().unwrap() = pv.clone();
+                            if print_info {
+                                out!("info depth {} score {} pv {}", d, format_score(sc), pv_string(board, &pv));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
-    let resume_ok = RESUME_MAIN.load(Ordering::Relaxed) && num_threads == 1 && full_hard.is_some() && full_soft == full_hard && deep_mode;
-    let main_move = best_move;
     // ---- Tal's look ----
     // (with a fixed time for the move the look also runs without a sacrifice to look at: the
     // main search stops early when its move is stable, and the quiet tries get what is left)
@@ -3998,7 +4078,6 @@ fn search_position_inner(
     if resume_ok && best_move == main_move && best_score.abs() < MATE_BOUND && !gui_stop.load(Ordering::Relaxed) {
         let h = full_hard.unwrap();
         if h.saturating_sub(start.elapsed()) >= h / 20 {
-            TAL_MODE.store(false, Ordering::Relaxed);
             s.stop = Arc::new(AtomicBool::new(false));
             s.hard_limit = Some(h);
             s.root_only.clear();
@@ -4006,6 +4085,7 @@ fn search_position_inner(
             while depth <= max_depth && best_score.abs() < MATE_BOUND {
                 s.root_depth = depth;
                 s.root_partial = None;
+                TAL_MODE.store(MATE_NET.load(Ordering::Relaxed) && best_score < TAL_MODE_BELOW.load(Ordering::Relaxed), Ordering::Relaxed);
                 let sc = aspiration(&mut s, board, depth, best_score);
                 let stopped = s.stop.load(Ordering::Relaxed);
                 let found = if stopped { s.root_partial.filter(|&(m, v)| Some(m) != best_move && v > best_score) } else { s.root_pv().first().map(|&m| (m, sc)) };
@@ -4025,6 +4105,7 @@ fn search_position_inner(
                 done_depth = depth;
                 depth += 1;
             }
+            TAL_MODE.store(false, Ordering::Relaxed);
         }
     }
 
