@@ -2,6 +2,7 @@
 
 use crate::bb;
 use crate::eval::{evaluate, see, value};
+use crate::net::Memory;
 use crate::pos::{Variant::*, *};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -72,6 +73,17 @@ impl Table {
         s[0].store(h ^ d, Relaxed);
         s[1].store(d, Relaxed);
     }
+    /// Asks for a slot ahead of time.
+    #[inline(always)]
+    fn fetch(&self, h: u64) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::*;
+            _mm_prefetch::<_MM_HINT_T0>(self.at(h) as *const _ as *const i8);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = h;
+    }
     fn full(&self) -> usize {
         let age = self.age.load(Relaxed) & 63;
         self.slots.iter().take(1000).filter(|s| s[1].load(Relaxed) != 0 && s[1].load(Relaxed) >> 58 == age).count()
@@ -131,6 +143,9 @@ struct Frame {
     null: bool,
 }
 
+/// Corrections: how far the evaluation was off lately in positions sharing something with this one.
+const FIX: usize = 1 << 14;
+
 type Hist = Vec<i16>;
 const SLOTS: usize = 6 * 64;
 
@@ -145,6 +160,7 @@ pub struct Searcher {
     quiet: Hist, // [colour][from or 64+piece][to]
     cont: Hist,  // [previous slot][slot]
     capt: Hist,  // [piece][to][victim]
+    fix: Hist,   // [what is shared][colour][key]
     frames: Vec<Frame>,
     path: Vec<u64>,
     root_ply: usize,
@@ -154,6 +170,9 @@ pub struct Searcher {
     done: bool,
     sel: usize,
     out: bool,
+    mem: Memory,
+    /// helpers: the first searcher is done
+    ended: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -182,6 +201,7 @@ impl Searcher {
             quiet: vec![0; 2 * 72 * 64],
             cont: vec![0; SLOTS * SLOTS],
             capt: vec![0; 6 * 64 * 8],
+            fix: vec![0; 4 * 2 * FIX],
             frames: vec![Frame { killers: [Move::NULL; 2], eval: 0, slot: 0, null: false }; MAX_PLY + 8],
             path: Vec::new(),
             root_ply: 0,
@@ -191,6 +211,8 @@ impl Searcher {
             done: false,
             sel: 0,
             out: false,
+            mem: Memory::new(),
+            ended: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -198,6 +220,7 @@ impl Searcher {
         self.quiet.fill(0);
         self.cont.fill(0);
         self.capt.fill(0);
+        self.fix.fill(0);
     }
 
     /// Searches `p`; `before` holds the hashes of the game's earlier positions.
@@ -295,7 +318,7 @@ impl Searcher {
         self.nodes += 1;
         if self.nodes & 1023 == 0 {
             let all = self.total.fetch_add(1024, Relaxed) + 1024;
-            if self.stop.load(Relaxed) || (self.main && (self.lim.hard.is_some_and(|h| self.start.elapsed() >= h) || all >= self.lim.nodes)) {
+            if self.stop.load(Relaxed) || (!self.main && self.ended.load(Relaxed)) || (self.main && (self.lim.hard.is_some_and(|h| self.start.elapsed() >= h) || all >= self.lim.nodes)) {
                 self.done = true;
             }
         } else if self.nodes >= self.lim.nodes {
@@ -321,6 +344,31 @@ impl Searcher {
             i += 2;
         }
         bare(p)
+    }
+
+    #[inline(always)]
+    fn judge(&mut self, p: &Pos) -> i32 {
+        evaluate(p, &mut self.mem)
+    }
+
+    /// The four shared things: pawns, each side's pieces, and the move before.
+    #[inline(always)]
+    fn fix_slots(&self, p: &Pos, ply: usize) -> [usize; 4] {
+        const M: [u64; 6] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x27D4_EB2F_1656_67C5, 0xD6E8_FEB8_6659_FD93, 0xA076_1D64_78BD_642F];
+        let small = |x: u64| (x >> 50) as usize & (FIX - 1);
+        let army = |c: usize| (1..6).fold(0u64, |h, q| (h ^ p.by[c][q]).wrapping_mul(M[q]).rotate_left(23)).wrapping_mul(M[0]);
+        let pawns = (p.by[0][P].wrapping_mul(M[0]) ^ p.by[1][P].wrapping_mul(M[1]).rotate_left(31)).wrapping_mul(M[2]);
+        let last = if ply > 0 { self.frames[ply - 1].slot } else { 0 };
+        let side = p.stm * FIX;
+        [side + small(pawns), 2 * FIX + side + small(army(0)), 4 * FIX + side + small(army(1)), 6 * FIX + side + last]
+    }
+
+    fn fixed(&self, raw: i32, at: &[usize; 4]) -> i32 {
+        if knob(1) != 0 {
+            return raw;
+        }
+        let sum = self.fix[at[0]] as i32 + self.fix[at[1]] as i32 + self.fix[at[2]] as i32 + self.fix[at[3]] as i32;
+        (raw + sum / 128).clamp(-WON + 1000, WON - 1000)
     }
 
     fn draw_score(&self, p: &Pos) -> i32 {
@@ -406,7 +454,7 @@ impl Searcher {
         }
         self.sel = self.sel.max(ply);
         if ply >= MAX_PLY - 4 {
-            return evaluate(p);
+            return self.judge(p);
         }
         let pv_node = beta - alpha > 1;
         let us = p.stm;
@@ -417,15 +465,17 @@ impl Searcher {
             }
         }
         let tt_move = hit.map_or(Move::NULL, |h| h.m);
-        let raw = if p.check { -INF } else { hit.filter(|h| h.eval > -INF).map_or_else(|| evaluate(p), |h| h.eval) };
-        let mut eval = raw;
+        let raw = if p.check { -INF } else { hit.filter(|h| h.eval > -INF).map_or_else(|| self.judge(p), |h| h.eval) };
+        let at = self.fix_slots(p, ply);
+        let fair = if p.check { raw } else { self.fixed(raw, &at) };
+        let mut eval = fair;
         if let Some(h) = hit {
             if !p.check && h.score.abs() < WON && (h.bound == 3 || (h.bound == 1 && h.score > eval) || (h.bound == 2 && h.score < eval)) {
                 eval = h.score;
             }
         }
-        self.frames[ply].eval = raw;
-        let improving = !p.check && ply >= 2 && raw > self.frames[ply - 2].eval;
+        self.frames[ply].eval = fair;
+        let improving = !p.check && ply >= 2 && fair > self.frames[ply - 2].eval;
         if skip.is_null() && !root {
             self.frames[ply + 1].killers = [Move::NULL; 2];
         }
@@ -461,6 +511,43 @@ impl Searcher {
                 }
                 if s >= beta {
                     return if s > WON { beta } else { s };
+                }
+            }
+        }
+        // a capture that already wins a lot at a lower depth is good enough
+        let high = beta + 180 + 70 * sharp;
+        if knob(4) == 0 && !pv_node && calm && skip.is_null() && depth >= 5 && beta.abs() < WON - 2000 && !hit.is_some_and(|h| h.depth >= depth - 3 && h.score < high) {
+            let mut l = List::new();
+            p.moves(&mut l, true);
+            let mut sc = [0i32; 512];
+            for i in 0..l.n {
+                sc[i] = self.capture_score(p, l.m[i]) + if l.m[i] == tt_move { 1 << 24 } else { 0 };
+            }
+            for i in 0..l.n {
+                let b = (i..l.n).max_by_key(|&j| sc[j]).unwrap();
+                l.m.swap(i, b);
+                sc.swap(i, b);
+                let m = l.m[i];
+                if see(p, m) < (high - fair).max(0) / 2 {
+                    continue;
+                }
+                let c = p.make(m);
+                if !p.ok_after(&c) {
+                    continue;
+                }
+                self.frames[ply].slot = Self::slot(p, m);
+                self.path.push(p.hash);
+                let mut s = -self.qsearch(&c, -high, -high + 1, ply + 1, 0);
+                if s >= high {
+                    s = -self.search(&c, depth - 4, -high, -high + 1, ply + 1, !cut, Move::NULL);
+                }
+                self.path.pop();
+                if self.done {
+                    return 0;
+                }
+                if s >= high {
+                    self.tt.put(p.hash, ply, m, s, raw, depth - 3, 1);
+                    return s;
                 }
             }
         }
@@ -510,11 +597,14 @@ impl Searcher {
         let mut count = 0usize;
         let mut tried_q: Vec<Move> = Vec::new();
         let mut tried_c: Vec<Move> = Vec::new();
+        let mut enough = false; // no more quiet moves wanted: the order of the rest is no matter
         for i in 0..l.n {
             let mut b = i;
-            for j in i + 1..l.n {
-                if sc[j] > sc[b] {
-                    b = j;
+            if !enough {
+                for j in i + 1..l.n {
+                    if sc[j] > sc[b] {
+                        b = j;
+                    }
                 }
             }
             l.m.swap(i, b);
@@ -525,25 +615,30 @@ impl Searcher {
             }
             let noisy = Self::is_capture(p, m) || m.promo().is_some();
             // late quiet moves are skipped before the board is even set up
-            if !root && !noisy && depth <= 5 && best > -WON && !p.check && v != Antichess && ord < 8_000_000 && !maybe_check(p, m) {
+            if !root && !noisy && depth <= 5 && best > -WON && calm && ord < 8_000_000 && !maybe_check(p, m) {
                 let lim = (4 + depth * depth) as usize * (1 + (v == Crazyhouse) as usize) / if improving { 1 } else { 2 };
-                if count >= lim.max(4) || raw + 120 + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha {
+                if count >= lim.max(4) {
+                    enough = true;
+                    continue;
+                }
+                if ord < -3500 * depth && knob(2) == 0 || fair + 120 + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha {
                     continue;
                 }
             }
             let c = p.make(m);
+            self.tt.fetch(c.hash);
             if !p.ok_after(&c) {
                 continue;
             }
             count += 1;
             let gives = c.check;
-            let safe_to_prune = !root && best > -WON && !gives && !p.check && v != Antichess;
+            let safe_to_prune = !root && best > -WON && !gives && calm;
             if safe_to_prune && !noisy {
                 let lim = (4 + depth * depth) as usize * (1 + (v == Crazyhouse) as usize) / if improving { 1 } else { 2 };
                 if depth <= 5 && count > lim.max(4) {
                     continue;
                 }
-                if depth <= 5 && raw + 120 + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha && ord < 8_000_000 {
+                if depth <= 5 && fair + 120 + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha && ord < 8_000_000 {
                     continue;
                 }
                 if depth <= 5 && v != Atomic && love == 0 && see(p, m) < -60 * depth {
@@ -579,9 +674,11 @@ impl Searcher {
                             return 0;
                         }
                         if s < sbeta {
-                            ext = 1;
+                            ext = 1 + (!pv_node && s < sbeta - 30 && ply as i32 <= 2 * self.lim.depth.min(30) && knob(3) == 0) as i32;
                         } else if s >= beta && s.abs() < WON {
                             return s;
+                        } else if h.score >= beta && knob(3) == 0 {
+                            ext = -1;
                         }
                     }
                 }
@@ -609,7 +706,7 @@ impl Searcher {
                     if v == Antichess || p.check {
                         r -= 1;
                     }
-                    r = r.clamp(0, nd - 1);
+                    r = r.clamp(0, (nd - 1).max(0));
                 }
                 s = -self.search(&c, nd - r, -wa - 1, -wa, ply + 1, true, Move::NULL);
                 if s > wa && r > 0 {
@@ -679,6 +776,13 @@ impl Searcher {
                 self.reward_capture(p, m, -by);
             }
         }
+        if skip.is_null() && !p.check && best.abs() < WON && (best_m.is_null() || !(Self::is_capture(p, best_m) || best_m.promo().is_some())) && !(best >= beta && best <= fair) && !(best <= orig && best >= fair) {
+            let off = ((best - fair) * depth / 8).clamp(-256, 256);
+            for i in at {
+                let h = &mut self.fix[i];
+                *h += (off * 8 - *h as i32 * off.abs() / 1024) as i16;
+            }
+        }
         if skip.is_null() && !(root && !self.lim.only.is_empty()) {
             let bound = if best >= beta { 1 } else if best > orig { 3 } else { 2 };
             self.tt.put(p.hash, ply, if best > orig { best_m } else { Move::NULL }, best, raw, depth, bound);
@@ -718,12 +822,16 @@ impl Searcher {
         }
         self.sel = self.sel.max(ply);
         if ply >= MAX_PLY - 4 {
-            return evaluate(p);
+            return self.judge(p);
         }
         if p.half >= 100 || bare(p) {
             return self.draw_score(p);
         }
         let us = p.stm;
+        // a third check wins at once
+        if v == ThreeCheck && knob(8) == 0 && p.checks[us] == 2 && has_check(p, us) && p.legal_moves().into_iter().any(|m| maybe_check(p, m) && p.make(m).check) {
+            return MATE - ply as i32 - 1;
+        }
         // a king one step from winning
         if let Some(k) = p.king(us) {
             let goal = match v {
@@ -746,6 +854,7 @@ impl Searcher {
         }
         let mut l = List::new();
         let mut raw = -INF;
+        let mut fair = -INF;
         let mut best = -INF;
         let mut all = p.check;
         if p.check {
@@ -759,17 +868,18 @@ impl Searcher {
             all = forced && q < 4;
             if !all {
                 l.n = 0;
-                raw = hit.map_or_else(|| evaluate(p), |h| h.eval);
+                raw = hit.map_or_else(|| self.judge(p), |h| h.eval);
                 best = raw;
             }
         } else {
-            raw = hit.filter(|h| h.eval > -INF).map_or_else(|| evaluate(p), |h| h.eval);
-            best = raw;
+            raw = hit.filter(|h| h.eval > -INF).map_or_else(|| self.judge(p), |h| h.eval);
+            fair = self.fixed(raw, &self.fix_slots(p, ply));
+            best = fair;
             if best >= beta {
                 return best;
             }
             alpha = alpha.max(best);
-            let checks = q == 0 && v == ThreeCheck;
+            let checks = q == 0 && (v == ThreeCheck || (v == Crazyhouse && knob(5) != 0) || (matches!(v, KingOfTheHill | Atomic) && knob(6) != 0));
             p.moves(&mut l, !checks);
         }
         if best >= beta {
@@ -804,7 +914,7 @@ impl Searcher {
                         }
                     } else if v != Antichess {
                         let g = see(p, m);
-                        if g < 0 || raw + g + 250 <= alpha && p.checks[us] < 2 && p.promoted == 0 && v != Crazyhouse {
+                        if g < 0 || fair + g + 250 <= alpha && p.checks[us] < 2 && p.promoted == 0 && v != Crazyhouse {
                             continue;
                         }
                     }
@@ -814,6 +924,7 @@ impl Searcher {
                 continue; // deep in a check sequence one quiet way out is enough
             }
             let c = p.make(m);
+            self.tt.fetch(c.hash);
             if !noisy && !all && !c.check {
                 continue; // only the checks were wanted
             }
@@ -845,6 +956,28 @@ impl Searcher {
     }
 }
 
+/// Has `c` a move that gives check (discovered ones left out)?
+fn has_check(p: &Pos, c: usize) -> bool {
+    let Some(k) = p.king(c ^ 1) else { return false };
+    let occ = p.occ();
+    let free = !p.col[c];
+    let (dr, db) = (bb::rook(k, occ), bb::bishop(k, occ));
+    let from = [0, bb::KNIGHT[k], db, dr, dr | db];
+    for q in 1..5 {
+        if bb::Bits(p.by[c][q]).any(|s| {
+            // the piece may stand in its own way
+            let a = piece_attacks(q, c, s, occ) & free;
+            a & from[q] != 0
+        }) {
+            return true;
+        }
+    }
+    let hits = bb::PAWN[c ^ 1][k];
+    let push = if c == 0 { p.by[c][P] << 8 } else { p.by[c][P] >> 8 } & !occ;
+    let takes = bb::Bits(hits & p.col[c ^ 1]).any(|t| bb::PAWN[c ^ 1][t] & p.by[c][P] != 0);
+    push & hits != 0 || takes
+}
+
 /// Could this quiet move give check? (Never says no wrongly.)
 fn maybe_check(p: &Pos, m: Move) -> bool {
     let Some(k) = p.king(p.stm ^ 1) else { return false };
@@ -867,21 +1000,107 @@ fn bare(p: &Pos) -> bool {
 }
 
 /// A search with helpers: `threads` searchers share the table, the first one decides.
-pub fn go_threads(pool: &mut [Searcher], p: &Pos, before: &[u64], lim: Limits, taste: Taste, out: bool) -> Found {
-    let tt = pool[0].tt.clone();
-    tt.age.fetch_add(1, Relaxed);
-    pool[0].total.store(0, Relaxed);
+fn team(pool: &mut [Searcher], p: &Pos, before: &[u64], lim: Limits, taste: Taste, out: bool) -> Found {
     let total = pool[0].total.clone();
     let stop = pool[0].stop.clone();
     let (first, rest) = pool.split_first_mut().unwrap();
+    let ended = Arc::new(AtomicBool::new(false));
     std::thread::scope(|s| {
         for h in rest.iter_mut() {
             h.total = total.clone();
+            h.ended = ended.clone();
             let lim = Limits { depth: lim.depth, only: lim.only.clone(), ..Limits::default() };
             std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, move || h.go(p, before, lim, taste, false)).unwrap();
         }
         let f = first.go(p, before, lim, taste, out);
-        stop.store(true, Relaxed);
+        ended.store(true, Relaxed);
+        let _ = &stop;
         f
     })
+}
+
+/// May a sacrifice worth `given` be played where the best move is worth `best`? `sure`: the line
+/// shows the material going and staying gone.
+fn price(best: i32, given: i32, sure: bool) -> bool {
+    if best > WON {
+        // a forced win may take a detour, but only for a sacrifice that is one
+        return if sure { given >= 500 } else { given > WON && best - given <= 2 };
+    }
+    // near equality it has to be nearly as good; in a won game the game only has to stay won
+    let near = if sure { 40 + knob(10) } else { 15 };
+    given >= best - near && given >= -60 || given >= 300 + knob(11) && given * 100 >= best * 45
+}
+
+/// The engine's move: the best one, or - as long as the game has not had a real sacrifice yet - a
+/// sacrifice that is about as good, looked for in a share of the time.
+pub fn go_threads(pool: &mut [Searcher], p: &Pos, before: &[u64], mut lim: Limits, taste: Taste, owed: bool, out: bool) -> Found {
+    pool[0].tt.age.fetch_add(1, Relaxed);
+    pool[0].total.store(0, Relaxed);
+    let t0 = Instant::now();
+    let limited = lim.soft.is_some() || lim.hard.is_some() || lim.nodes != u64::MAX || lim.depth < 100;
+    let owed = owed && limited && lim.only.is_empty() && p.v != Antichess;
+    let gifts: Vec<Move> = if owed { p.legal_moves().into_iter().filter(|&m| crate::sac::offers(p, m)).collect() } else { vec![] };
+    let whole = lim.clone();
+    if !gifts.is_empty() {
+        lim.soft = lim.soft.map(|t| t.mul_f64(0.85));
+        if lim.soft.is_none() {
+            lim.hard = lim.hard.map(|t| t.mul_f64(0.75));
+        }
+        if lim.nodes != u64::MAX {
+            lim.nodes = lim.nodes / 4 * 3;
+        }
+    }
+    let f = team(pool, p, before, lim, taste, out);
+    if gifts.is_empty() || gifts.contains(&f.best) || f.score < -150 || pool[0].stop.load(Relaxed) {
+        return f;
+    }
+    // the look: a few goes, leaving out sacrifices that turn out to be none
+    let mut left = gifts;
+    let end_time = whole.hard.map(|h| whole.soft.map_or(h, |s| t0.elapsed() + s.mul_f64(0.3)).min(h));
+    let mut spare = None;
+    for go in 0..5 {
+        let now = t0.elapsed();
+        let mut l = Limits { only: left.clone(), depth: if whole.depth < 100 { (whole.depth - 1).max(1) } else { f.depth.max(4) }, ..Limits::default() };
+        if let Some(e) = end_time {
+            if e <= now + Duration::from_millis(1) {
+                break;
+            }
+            l.hard = Some((e - now).mul_f64(if go == 4 { 1.0 } else { 0.45 }));
+        }
+        if whole.nodes != u64::MAX {
+            let used = pool[0].total.load(Relaxed);
+            if used >= whole.nodes {
+                break;
+            }
+            l.nodes = used + (whole.nodes - used) * 45 / 100;
+        }
+        let s = team(pool, p, before, l, Taste { bonus: 0, floor: 0 }, false);
+        if knob(14) != 0 {
+            eprintln!("LOOK go {go} best {} {} d{} | gift {} {} d{} through {:?} pv {}", f.best, f.score, f.depth, s.best, s.score, s.depth, crate::sac::goes_through(p, &s.pv), s.pv.iter().take(7).map(|m| m.to_string()).collect::<Vec<_>>().join(" "));
+        }
+        if s.depth < (f.depth / 2).min(6) || pool[0].stop.load(Relaxed) || !price(f.score, s.score, true) {
+            break;
+        }
+        match crate::sac::goes_through(p, &s.pv) {
+            Some(true) => {
+                if out {
+                    pool[0].info(&s);
+                }
+                return s;
+            }
+            None if spare.is_none() && price(f.score, s.score, false) => spare = Some(s.clone()),
+            _ => {}
+        }
+        left.retain(|m| *m != s.best);
+        if left.is_empty() {
+            break;
+        }
+    }
+    if let Some(s) = spare {
+        if out {
+            pool[0].info(&s);
+        }
+        return s;
+    }
+    f
 }
