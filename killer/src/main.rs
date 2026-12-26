@@ -94,7 +94,7 @@ impl Engine {
             let inc = get(i).unwrap_or(0) as f64;
             let t = (t as f64 - self.overhead as f64).max(1.0);
             let left = get("movestogo").map_or(24.0, |m| (m as f64 + 2.0).min(24.0));
-            let aim = (t / left + inc * 0.75).min(t * 0.7);
+            let aim = ((t / left + inc * 0.75) * self.k[53] as f64 / 100.0).min(t * 0.7);
             l.time = Some((ms(aim), ms((aim * 4.0).min(t * 0.55).max(aim.min(t * 0.8)))));
         }
         l

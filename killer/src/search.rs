@@ -52,8 +52,8 @@ pub const DEFAULTS: [i32; KN] = [
     // sacrifices: 46 what one may cost in a level game, 47 share of the time to look for one
     // (percent), 48 not when worse than this, 49 won, 50 depth it may be short of,
     // 51 what a won game must still be worth after it
-    // 52 bonus in the evaluation while one is wanted
-    50, 35, 40, 350, 2, 200, 0, 0,
+    // 52 bonus in the evaluation while one is wanted; 53 time per move in percent
+    50, 35, 40, 350, 2, 200, 0, 100,
 ];
 pub struct Shared {
     pub tt: Table,
@@ -81,9 +81,11 @@ struct Ply {
     skip: u16,
     cutoffs: i32,
     ext: i32,
+    /// what the other side attacked when the move was made
+    thr: BitBoard,
 }
 
-const EMPTY: Ply = Ply { eval: NOEVAL, raw: 0, mv: 0, cont: 0, noisy: false, skip: 0, cutoffs: 0, ext: 0 };
+const EMPTY: Ply = Ply { eval: NOEVAL, raw: 0, mv: 0, cont: 0, noisy: false, skip: 0, cutoffs: 0, ext: 0, thr: BitBoard::EMPTY };
 const PT: usize = 12 * 64;
 const CORR: usize = 16384;
 const PHIST: usize = 1024;
@@ -611,7 +613,8 @@ impl Searcher {
                     if b.piece_on(m.from).is_some_and(|_| b.colors(b.side_to_move()).has(m.from)) && !is_noisy(b, m) {
                         let pt = self.pt(b, m);
                         let bonus = (self.k[32] * depth - self.k[33]).min(self.k[34]) / 2;
-                        self.reward_quiet(b, ply, m, pt, BitBoard::EMPTY, bonus, false);
+                        let thr = attacks(b, !b.side_to_move())[3];
+                        self.reward_quiet(b, ply, m, pt, thr, bonus, false);
                     }
                 }
                 return h.score;
@@ -657,7 +660,8 @@ impl Searcher {
             if p.mv != 0 && !p.noisy && p.eval != NOEVAL {
                 let by = (-(p.eval + stat) * 6).clamp(-900, 700);
                 let m = unpack(p.mv);
-                bump(&mut self.h.quiet[!us as usize][m.from as usize * 64 + m.to as usize][0], by);
+                let at = p.thr.has(m.from) as usize * 2 + p.thr.has(m.to) as usize;
+                bump(&mut self.h.quiet[!us as usize][m.from as usize * 64 + m.to as usize][at], by);
             }
         }
         if let Some(h) = hit {
@@ -745,6 +749,7 @@ impl Searcher {
         // ---- the moves ----
         let lesser = attacks(b, !us);
         let thr = lesser[3];
+        self.ss[ply + O].thr = thr;
         let tt = legal(b, ttmv);
         let tt_noisy = tt.is_some_and(|m| is_noisy(b, m));
         let (mut best, mut bmv) = (-INF, 0u16);
