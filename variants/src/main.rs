@@ -1,6 +1,8 @@
 mod bb;
 mod eval;
+mod net;
 mod pos;
+mod sac;
 mod search;
 mod tune;
 mod uci;

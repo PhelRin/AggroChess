@@ -8,7 +8,7 @@ Current version: **5.2.0**. What changed in each version is on the [Releases](ht
 * **Play it on Android:** the APK in the [latest release](https://github.com/PhelRin/AggroChess/releases/latest) is an app: install it and play AggroChess offline. Chess apps such as DroidFish can also use it as their engine.
 * **Watch it solve puzzles:** https://playaggro.netlify.app/puzzles.html
 * **Use it in a chess GUI:** download `aggro_chess.exe` (Windows) or `aggro_chess-linux-x86_64` (Linux) from the latest release. It is a standard UCI engine, so it works in Coliseum, Arena, Cute Chess, BanksiaGUI, lichess-bot and others. The release also has a WebAssembly build for web projects.
-* **Play variants with it:** `aggro_variants.exe` (Windows) and `aggro_variants-linux-x86_64` (Linux) in the same release are **AggroChess Variants**, its sister engine for crazyhouse, atomic, antichess, horde, king of the hill, three-check and racing kings. See [variants/](variants/README.md). Chess960 is played by AggroChess itself.
+* **Play variants with it:** `aggro_variants.exe` (Windows) and `aggro_variants-linux-x86_64` (Linux) in the [Variants 1.1 release](https://github.com/PhelRin/AggroChess/releases/tag/variants-v1.1.0) are **AggroChess Variants**, its sister engine for crazyhouse, atomic, antichess, horde, king of the hill, three-check and racing kings. See [variants/](variants/README.md). Chess960 is played by AggroChess itself.
 
 ## What it does
 
