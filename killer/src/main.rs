@@ -102,7 +102,6 @@ impl Engine {
 
     fn go(&mut self, l: Limits, say: bool) -> Found {
         let taste = self.taste();
-        self.sh.stop.store(false, Relaxed);
         self.sh.nodes.store(0, Relaxed);
         self.sh.tt.next_search();
         let (b, g) = (&self.board, &self.game);
@@ -150,7 +149,7 @@ fn sacrifice(own: &[i32], said: &[Option<i32>]) -> Option<(usize, bool)> {
 }
 
 fn shared(mb: usize) -> Shared {
-    Shared { tt: tt::Table::new(mb), stop: false.into(), nodes: 0.into() }
+    Shared { tt: tt::Table::new(mb), stop: Default::default(), nodes: 0.into() }
 }
 
 fn read(b: &Board, s: &str) -> Option<Move> {
@@ -190,6 +189,7 @@ fn bench(e: &mut Engine, depth: i32) {
         e.pool[0].new_game();
         e.board = Board::from_fen(f, false).unwrap();
         e.game.clear();
+        e.sh.stop.store(false, Relaxed);
         e.go(Limits { depth: Some(depth), ..Default::default() }, false);
         n += e.sh.nodes.load(Relaxed);
     }
@@ -210,14 +210,16 @@ fn main() {
     }
     // reading goes on while a search runs, so "stop" gets through
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let stop = Arc::new(std::sync::Mutex::new(e.sh.clone()));
-    let st = stop.clone();
+    let stop = e.sh.stop.clone();
     std::thread::spawn(move || {
         for l in std::io::stdin().lock().lines() {
             let Ok(l) = l else { break };
             let c = l.trim();
+            // set here, in the order they were sent: a stop right behind its go must not get lost
             if c == "stop" || c == "quit" {
-                st.lock().unwrap().stop.store(true, Relaxed);
+                stop.store(true, Relaxed);
+            } else if c.starts_with("go") {
+                stop.store(false, Relaxed);
             }
             let quit = c == "quit";
             if tx.send(l).is_err() || quit {
@@ -252,8 +254,7 @@ fn main() {
                         if let Ok(mb) = val.parse() {
                             let n = e.pool.len();
                             e.pool.clear();
-                            e.sh = Arc::new(shared(mb));
-                            *stop.lock().unwrap() = e.sh.clone();
+                            e.sh = Arc::new(Shared { stop: e.sh.stop.clone(), ..shared(mb) });
                             e.threads(n);
                         }
                     }

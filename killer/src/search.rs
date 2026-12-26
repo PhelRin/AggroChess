@@ -18,37 +18,37 @@ pub const KN: usize = 54;
 #[rustfmt::skip]
 pub const DEFAULTS: [i32; KN] = [
     // 0 reverse futility: per depth, off when improving, max depth
-    78, 60, 9,
+    82, 50, 9,
     // 3 razoring: base, per depth
-    200, 260,
+    192, 282,
     // 5 null move: static margin, per depth, base reduction, depth divisor, eval divisor
-    150, 16, 4, 3, 200,
+    174, 15, 4, 3, 200,
     // 10 probcut: margin, off when improving
-    190, 60,
+    203, 62,
     // 12 futility: base, per depth, max depth
-    110, 95, 9,
+    115, 110, 9,
     // 15 history pruning: per depth
-    3500,
+    4196,
     // 16 exchanges: quiet per depth^2, captures per depth
-    22, 95,
+    23, 80,
     // 18 singular: margin/16 per depth, double, triple
-    18, 14, 100,
+    21, 15, 99,
     // 21 lmr quiet base, divisor (hundredths), noisy base, divisor
-    85, 210, 20, 330,
+    96, 216, 22, 312,
     // 25 lmr terms in 1/1024 plies: cut node, no tt move, pv, improving, tt noisy, check, history divisor
-    1700, 700, 1000, 700, 900, 900, 8200,
+    1327, 643, 885, 670, 1035, 812, 7498,
     // 32 history bonus: per depth, off, max
-    170, 80, 1700,
+    207, 67, 1799,
     // 35 history malus: per depth, off, max
-    260, 100, 1300,
+    298, 80, 1338,
     // 38 correction weights: pawn, minor, sides, continuation
-    64, 48, 64, 56,
+    68, 46, 73, 58,
     // 42 quiescence margin
-    150,
+    124,
     // 43 aspiration start
     12,
     // 44 evaluation scale in percent, 45 history in futility
-    100, 400,
+    100, 397,
     // sacrifices: 46 what one may cost in a level game, 47 share of the time to look for one
     // (percent), 48 not when worse than this, 49 won, 50 depth it may be short of,
     // 51 what a won game must still be worth after it
@@ -57,7 +57,7 @@ pub const DEFAULTS: [i32; KN] = [
 ];
 pub struct Shared {
     pub tt: Table,
-    pub stop: AtomicBool,
+    pub stop: Arc<AtomicBool>,
     pub nodes: AtomicU64,
 }
 
