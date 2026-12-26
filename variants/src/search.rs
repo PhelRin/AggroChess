@@ -284,7 +284,7 @@ impl Searcher {
                     if let Some(soft) = self.lim.soft {
                         let k = [1.5, 1.2, 1.0, 0.85, 0.75, 0.65][steady.min(5)] * if fell { 1.5 } else { 1.0 };
                         let easy = legal.len() == 1 && d >= 6;
-                        if easy || self.start.elapsed() >= soft.mul_f64(k * (0.6 + knob(1) as f64 / 100.0)) {
+                        if easy || self.start.elapsed() >= soft.mul_f64(k * 0.85) {
                             break;
                         }
                     }
