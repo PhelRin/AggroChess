@@ -120,11 +120,10 @@ fn bump(h: &mut i16, by: i32) {
     *h += (by - *h as i32 * by.abs() / 16384) as i16;
 }
 
+/// What is still wrong after the correction is added on, the more the closer to zero it stands.
 #[inline]
-fn learn(h: &mut i16, err: i32, w: i32) {
-    // a running mean of (what the search found - what the evaluation said), in 1/64 points
-    let x = *h as i32;
-    *h = (x + (err * 64 - x) * w / 256).clamp(-64 * 160, 64 * 160) as i16;
+fn learn(h: &mut i16, by: i32) {
+    *h += (by - *h as i32 * by.abs() / 1024) as i16;
 }
 
 pub struct Searcher {
@@ -514,7 +513,7 @@ impl Searcher {
         let mat = (700 + phase(b) * 12) * self.k[44] / 100;
         let e = raw as i64 * mat as i64 / 1000;
         let e = e * (220 - b.halfmove_clock() as i64) / 220;
-        let mut e = e as i32 + c / (64 * 128);
+        let mut e = e as i32 + c / 832;
         if self.taste.bonus != 0 {
             let own = if self.taste.black { -points(b) } else { points(b) };
             if own <= self.taste.base - 2 {
@@ -528,15 +527,14 @@ impl Searcher {
         let key = self.keys[ply];
         let s = b.side_to_move() as usize;
         let ix = |x: u64| x as usize & (CORR - 1);
-        let w = (depth + 1).min(16);
-        // each table sees the error that is left, so they do not all learn the same thing twice
-        learn(&mut self.h.c_pawn[ix(key.pawn)][s], err, w);
-        learn(&mut self.h.c_minor[ix(key.minor)][s], err, w);
-        learn(&mut self.h.c_side[0][ix(key.side[0])][s], err, w);
-        learn(&mut self.h.c_side[1][ix(key.side[1])][s], err, w);
+        let w = (err * depth / 8).clamp(-256, 256);
+        learn(&mut self.h.c_pawn[ix(key.pawn)][s], w);
+        learn(&mut self.h.c_minor[ix(key.minor)][s], w);
+        learn(&mut self.h.c_side[0][ix(key.side[0])][s], w);
+        learn(&mut self.h.c_side[1][ix(key.side[1])][s], w);
         let (a, z) = (self.ss[ply + O - 1].cont, self.ss[ply + O - 2].cont);
         if a < PT {
-            learn(&mut self.h.c_cont[z][a], err, w);
+            learn(&mut self.h.c_cont[z][a], w);
         }
     }
 
