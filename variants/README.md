@@ -16,7 +16,7 @@ For normal chess and Chess960, use AggroChess itself.
 
 ## Using it
 
-Download `aggro_variants.exe` (Windows) or `aggro_variants-linux-x86_64` (Linux) from the [latest release](https://github.com/PhelRin/AggroChess/releases/latest). It is a UCI engine: add it to Coliseum, or any other program that supports these variants, and pick the variant there.
+Download `aggro_variants.exe` (Windows) or `aggro_variants-linux-x86_64` (Linux) from the [AggroChess Variants 1.1 release](https://github.com/PhelRin/AggroChess/releases/tag/variants-v1.1.0). It is a UCI engine: add it to Coliseum, or any other program that supports these variants, and pick the variant there.
 
 | Option | Default | |
 |---|---|---|
