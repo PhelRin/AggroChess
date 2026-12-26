@@ -26,20 +26,21 @@ struct Engine {
     pts: Vec<i32>,
     /// what this engine thought of the position when it made its move, by ply
     said: Vec<Option<i32>>,
-    first_black: bool,
+    k: [i32; KN],
     overhead: u64,
     chess960: bool,
 }
 
 impl Engine {
     fn new() -> Engine {
-        let mut e = Engine { sh: Arc::new(shared(16)), pool: Vec::new(), board: Board::default(), game: Vec::new(), pts: vec![0], said: Vec::new(), first_black: false, overhead: 20, chess960: false };
+        let mut e = Engine { sh: Arc::new(shared(16)), pool: Vec::new(), board: Board::default(), game: Vec::new(), pts: vec![0], said: Vec::new(), k: DEFAULTS, overhead: 20, chess960: false };
         e.threads(1);
         e
     }
 
     fn threads(&mut self, n: usize) {
         self.pool = (0..n).map(|i| Searcher::new(self.sh.clone(), i == 0)).collect();
+        self.pool.iter_mut().for_each(|p| p.k = self.k);
     }
 
     fn position(&mut self, w: &[&str]) {
@@ -52,7 +53,6 @@ impl Engine {
         };
         self.board = b;
         self.game.clear();
-        self.first_black = self.board.side_to_move() == Color::Black;
         self.pts = vec![points(&self.board)];
         for m in w.iter().skip(at + 1) {
             let Some(m) = read(&self.board, m) else { break };
@@ -65,24 +65,19 @@ impl Engine {
         }
     }
 
-    /// How much this search likes a sacrifice, by what the game has seen so far.
+    /// Does this move's search want a sacrifice? Until the game has had a real one.
     fn taste(&self) -> Taste {
-        let k = &self.pool[0].k;
         let black = self.board.side_to_move() == Color::Black;
         let own: Vec<i32> = self.pts.iter().map(|p| if black { -p } else { *p }).collect();
         let now = own.len() - 1;
-        let last = self.said.iter().take(now).rev().take(3).find_map(|x| *x).unwrap_or(0);
-        let mut t = Taste { black, base: if now >= 2 { own[now].min(own[now - 2]) } else { own[now] }, bonus: k[46] };
-        if t.base < -1 {
-            t.bonus = 0;
-        }
-        match sacrifice(&own, &self.said) {
-            Some((_, true)) => t.bonus = k[47],
-            Some((at, false)) => t = Taste { black, base: if at >= 2 { own[at].min(own[at - 2]) } else { own[at] }, bonus: k[46] },
-            None => {}
-        }
-        t.bonus = t.bonus * (100 + last.clamp(-100, 400) * k[48] / 100).max(0) / 100;
-        t
+        let base = |k: usize| if k >= 2 { own[k].min(own[k - 2]) } else { own[k] };
+        let (hungry, at) = match sacrifice(&own, &self.said) {
+            None => (base(now) >= -1, now),
+            Some((k, false)) => (false, k), // made, not yet proven: keep liking it
+            Some((_, true)) => return Taste::default(),
+        };
+        let bonus = if base(at) >= -1 { self.k[52] } else { 0 };
+        Taste { hungry: hungry && self.k[47] > 0, black, base: base(at), bonus }
     }
 
     fn limits(&self, w: &[&str]) -> Limits {
@@ -118,11 +113,11 @@ impl Engine {
             for h in rest {
                 let l = Limits { depth: l.depth, ..Default::default() };
                 h.chess960 = c960;
-                std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, move || h.go(b, g, l, taste, false)).unwrap();
+                std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, move || h.go(b, g, l, Taste::default(), false)).unwrap();
             }
             first.chess960 = c960;
             let f = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, move || {
-                let f = first.go(b, g, l, taste, say);
+                let f = first.think(b, g, l, taste, say);
                 sh.stop.store(true, Relaxed);
                 f
             }).unwrap();
@@ -271,7 +266,9 @@ fn main() {
                     "uci_chess960" => e.chess960 = val == "true",
                     _ => {
                         if let Some(i) = name.strip_prefix('x').and_then(|x| x.parse::<usize>().ok()).filter(|i| *i < KN) {
-                            e.pool.iter_mut().for_each(|p| p.k[i] = val.parse().unwrap_or(0));
+                            e.k[i] = val.parse().unwrap_or(0);
+                            let k = e.k;
+                            e.pool.iter_mut().for_each(|p| p.k = k);
                         }
                     }
                 }

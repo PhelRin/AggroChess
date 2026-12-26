@@ -14,7 +14,7 @@ const NOEVAL: i32 = 32002;
 pub const MAXPLY: usize = 246;
 
 /// Numbers under development, settable as UCI options x0, x1, ... when KILLER_DEV is set.
-pub const KN: usize = 49;
+pub const KN: usize = 54;
 #[rustfmt::skip]
 pub const DEFAULTS: [i32; KN] = [
     // 0 reverse futility: per depth, off when improving, max depth
@@ -47,9 +47,13 @@ pub const DEFAULTS: [i32; KN] = [
     150,
     // 43 aspiration start
     12,
-    // 44 evaluation scale in percent, 45 history in futility, sacrifices: 46 bonus, 47 bonus once
-    // the game has had one, 48 more of it when winning (percent per 100)
-    100, 400, 0, 0, 0,
+    // 44 evaluation scale in percent, 45 history in futility
+    100, 400,
+    // sacrifices: 46 what one may cost in a level game, 47 share of the time to look for one
+    // (percent), 48 not when worse than this, 49 won, 50 depth it may be short of,
+    // 51 what a won game must still be worth after it
+    // 52 bonus in the evaluation while one is wanted
+    50, 35, 40, 350, 2, 200, 0, 0,
 ];
 pub struct Shared {
     pub tt: Table,
@@ -138,7 +142,7 @@ pub struct Searcher {
     start: Instant,
     seldepth: usize,
     root_nodes: Vec<(u16, u64)>,
-    root_ban: Vec<u16>,
+    root_only: Vec<u16>,
     nmp_until: usize,
     lmr: Vec<[[i32; 64]; 2]>,
     lmr_key: [i32; 4],
@@ -148,11 +152,12 @@ pub struct Searcher {
     taste: Taste,
 }
 
-/// The liking for sacrifices: `bonus` for positions where `side` is two points or more below
-/// `base` (its material balance before anything was given up), pawns 1, minor pieces 3, rooks 5,
-/// queens 9.
+/// The liking for sacrifices: is one wanted now, and what `side to move` may be left with.
 #[derive(Clone, Copy, Default)]
 pub struct Taste {
+    pub hungry: bool,
+    /// a small sacrifice bonus in the evaluation, for positions where Black
+    /// (`black`) or White is two points or more below `base`
     pub black: bool,
     pub base: i32,
     pub bonus: i32,
@@ -173,7 +178,7 @@ struct Cand {
 
 struct Lists {
     n: usize,
-    m: [Cand; 256],
+    m: [std::mem::MaybeUninit<Cand>; 256],
 }
 
 const O: usize = 4; // stack frames before the root
@@ -196,7 +201,7 @@ impl Searcher {
             start: Instant::now(),
             seldepth: 0,
             root_nodes: Vec::new(),
-            root_ban: Vec::new(),
+            root_only: Vec::new(),
             nmp_until: 0,
             lmr: vec![[[0; 64]; 2]; 64],
             lmr_key: [0; 4],
@@ -225,6 +230,102 @@ impl Searcher {
         }
     }
 
+    /// A search, and when a sacrifice is wanted a second one of the moves that give up material
+    /// now: the best of them is played if it leaves the position good enough.
+    pub fn think(&mut self, b: &Board, game: &[u64], lim: Limits, taste: Taste, say: bool) -> Found {
+        if !taste.hungry || !self.main {
+            return self.go(b, game, lim, taste, say);
+        }
+        let part = |d: Duration, p: i32| d * p.max(1) as u32 / 100;
+        let first = 100 - self.k[47];
+        let mut l = lim.clone();
+        l.time = lim.time.map(|(aim, max)| (part(aim, first), if aim > max { part(max, first) } else { max }));
+        l.nodes = lim.nodes.map(|n| n * first as u64 / 100);
+        let f = self.go(b, game, l, taste, say);
+        let (win, s) = (self.k[49], f.score);
+        if s < -self.k[48] || s.abs() > WON || self.stopped() && lim.time.is_none() && lim.nodes.is_none() {
+            return f;
+        }
+        let floor = if s >= win { self.k[51] + (s - win) / 16 } else { (s - (s / 4).max(self.k[46])).min(self.k[51]) };
+        let offers = offers(b);
+        if offers.is_empty() || offers.contains(&f.mv) {
+            return f;
+        }
+        // time for the second look: as much as was kept back, and no more than is left
+        let used = self.start.elapsed();
+        let end = lim.time.map(|(aim, max)| if aim > max { max } else { (used + part(aim, self.k[47])).min(max) });
+        if end.is_some_and(|e| e <= used) {
+            return f;
+        }
+        self.sh.stop.store(false, Relaxed);
+        self.lim = Limits { time: end.map(|e| (e, e)), nodes: lim.nodes.map(|n| n.max(self.nodes + 1)), ..Default::default() };
+        self.root_only = offers;
+        let mut found = None;
+        let mut d = (f.depth - 6).max(1);
+        while !self.root_only.is_empty() {
+            self.ss.fill(EMPTY);
+            self.ss.iter_mut().for_each(|s| s.cont = PT);
+            let s = self.search::<true>(b, d, floor - 1, INF, 0, false);
+            if self.stopped() {
+                break;
+            }
+            if s < floor || self.pv[0].is_empty() {
+                // nothing now; a deeper look may see why one works, but only one step deeper
+                if d + 1 >= f.depth || found.is_some() {
+                    found = None;
+                    break;
+                }
+                d += 1;
+                continue;
+            }
+            let mv = self.pv[0][0];
+            if d + 3 >= f.depth && !self.lasts(b) {
+                // declined, or it all comes back: try the others
+                self.root_only.retain(|m| *m != mv);
+                found = None;
+                continue;
+            }
+            found = Some(Found { mv, ponder: self.pv[0].get(1).copied().unwrap_or(0), score: s, depth: d });
+            if say {
+                self.info(b, d, s);
+            }
+            if d >= f.depth {
+                break;
+            }
+            d += 1;
+        }
+        self.root_only.clear();
+        self.flush();
+        if say && std::env::var("KILLER_DEV").is_ok() {
+            println!("info string look {s} floor {floor} main {} at {d} of {} left {} {}", show(b, unpack(f.mv), false), f.depth, self.root_only.len(), match &found {
+                Some(x) => format!("{} {}", show(b, unpack(x.mv), false), x.score),
+                None => "none".into(),
+            });
+        }
+        match found {
+            Some(x) if x.depth + self.k[50] >= f.depth => x,
+            _ => f,
+        }
+    }
+
+    /// Does the expected line leave this side two points down at its next three turns?
+    fn lasts(&self, b: &Board) -> bool {
+        let sign = if b.side_to_move() == Color::White { 1 } else { -1 };
+        let base = points(b) * sign;
+        let mut c = b.clone();
+        let mut seen = 0;
+        for (i, m) in self.pv[0].iter().take(6).enumerate() {
+            c.play_unchecked(unpack(*m));
+            if i % 2 == 1 {
+                if points(&c) * sign > base - 2 {
+                    return false;
+                }
+                seen += 1;
+            }
+        }
+        seen > 0 || c.status() == GameStatus::Won
+    }
+
     /// `game`: hashes of the positions before `b`, since the last capture or pawn move.
     pub fn go(&mut self, b: &Board, game: &[u64], lim: Limits, taste: Taste, say: bool) -> Found {
         self.table();
@@ -235,7 +336,7 @@ impl Searcher {
         self.flushed = 0;
         self.done = 0;
         self.nmp_until = 0;
-        self.root_ban.clear();
+        self.root_only.clear();
         self.hashes.clear();
         self.hashes.extend_from_slice(game);
         self.hashes.push(b.hash());
@@ -620,7 +721,7 @@ impl Searcher {
         // ---- a capture that beats beta by a margin in a shallow search ----
         let pb = beta + self.k[10] - self.k[11] * improving as i32;
         if !PV && !checked && skip == 0 && depth >= 5 && beta.abs() < WON && !hit.is_some_and(|h| h.depth >= depth - 3 && h.score < pb && h.bound != NONE) {
-            let mut l = self.gen(b, ply, BitBoard::EMPTY, true);
+            let mut l = self.gen(b, ply, &[BitBoard::EMPTY; 4], true);
             let mut i = 0;
             while let Some(m) = l.pick(&mut i) {
                 if !see(b, m, pb - stat) {
@@ -644,7 +745,8 @@ impl Searcher {
         }
 
         // ---- the moves ----
-        let thr = attacks(b, !us)[3];
+        let lesser = attacks(b, !us);
+        let thr = lesser[3];
         let tt = legal(b, ttmv);
         let tt_noisy = tt.is_some_and(|m| is_noisy(b, m));
         let (mut best, mut bmv) = (-INF, 0u16);
@@ -654,7 +756,7 @@ impl Searcher {
         let mut nq = 0;
         let mut noisies: [Move; 32] = [NOMOVE; 32];
         let mut nn = 0;
-        let mut l = Lists { n: 0, m: [Cand { mv: NOMOVE, score: 0 }; 256] };
+        let mut l = None;
         let mut stage = 0;
         let mut i = 0;
         let mut no_quiets = false;
@@ -668,16 +770,16 @@ impl Searcher {
             } else {
                 if stage == 1 {
                     stage = 2;
-                    l = self.gen(b, ply, thr, false);
+                    l = Some(self.gen(b, ply, &lesser, false));
                 }
-                match l.pick(&mut i) {
+                match l.as_mut().unwrap().pick(&mut i) {
                     None => break,
                     Some(m) if pack(m) == ttmv => continue,
                     Some(m) => m,
                 }
             };
             let pm = pack(m);
-            if pm == skip || root && self.root_ban.contains(&pm) {
+            if pm == skip || root && !self.root_only.is_empty() && !self.root_only.contains(&pm) {
                 continue;
             }
             let noisy = is_noisy(b, m);
@@ -852,7 +954,7 @@ impl Searcher {
                 bump(&mut self.h.cont[c][p.cont], by);
             }
         }
-        if skip == 0 && !(root && !self.root_ban.is_empty()) {
+        if skip == 0 && !(root && !self.root_only.is_empty()) {
             let bound = if best >= beta { LOWER } else if PV && best > alpha0 { EXACT } else { UPPER };
             if !checked && (bmv == 0 || !is_noisy_u(b, bmv)) && best.abs() < WON && !(bound == LOWER && best <= stat) && !(bound == UPPER && best >= stat) {
                 self.correct(b, ply, best - stat, depth);
@@ -914,9 +1016,9 @@ impl Searcher {
             self.ss[ply + O].eval = NOEVAL;
         }
         let ttmv = hit.map_or(0, |h| h.mv);
-        let mut l = self.gen(b, ply, BitBoard::EMPTY, !checked);
+        let mut l = self.gen(b, ply, &[BitBoard::EMPTY; 4], !checked);
         if ttmv != 0 {
-            if let Some(c) = l.m[..l.n].iter_mut().find(|c| pack(c.mv) == ttmv) {
+            if let Some(c) = l.all().iter_mut().find(|c| pack(c.mv) == ttmv) {
                 c.score = i32::MAX;
             }
         }
@@ -1031,13 +1133,13 @@ impl Searcher {
         }
     }
 
-    fn gen(&self, b: &Board, ply: usize, thr: BitBoard, noisy_only: bool) -> Lists {
-        let mut l = Lists { n: 0, m: [Cand { mv: NOMOVE, score: 0 }; 256] };
+    fn gen(&self, b: &Board, ply: usize, lesser: &[BitBoard; 4], noisy_only: bool) -> Lists {
+        let mut l = Lists { n: 0, m: [const { std::mem::MaybeUninit::uninit() }; 256] };
         let us = b.side_to_move();
         let them = b.colors(!us);
         let ep = b.en_passant().map(|f| Square::new(f, Rank::Sixth.relative_to(us)).bitboard()).unwrap_or(BitBoard::EMPTY);
         let last = Rank::Eighth.relative_to(us).bitboard();
-        let lesser = if noisy_only { [BitBoard::EMPTY; 4] } else { attacks(b, !us) };
+        let thr = lesser[3];
         // squares where the queen, rook or a minor piece gives check
         let ek = b.king(!us);
         let occ = b.occupied();
@@ -1082,7 +1184,7 @@ impl Searcher {
                     }
                     s
                 };
-                l.m[l.n] = Cand { mv: m, score };
+                l.m[l.n].write(Cand { mv: m, score });
                 l.n += 1;
             }
             false
@@ -1093,19 +1195,27 @@ impl Searcher {
 
 impl Lists {
     #[inline]
+    fn all(&mut self) -> &mut [Cand] {
+        // the first n were written by `gen`
+        unsafe { std::slice::from_raw_parts_mut(self.m.as_mut_ptr().cast(), self.n) }
+    }
+
+    #[inline]
     fn pick(&mut self, i: &mut usize) -> Option<Move> {
-        if *i >= self.n {
-            return None;
-        }
-        let mut b = *i;
-        for j in *i + 1..self.n {
-            if self.m[j].score > self.m[b].score {
+        let at = *i;
+        let m = &mut self.all()[at..];
+        let mut b = 0;
+        for j in 1..m.len() {
+            if m[j].score > m[b].score {
                 b = j;
             }
         }
-        self.m.swap(*i, b);
+        if m.is_empty() {
+            return None;
+        }
+        m.swap(0, b);
         *i += 1;
-        Some(self.m[*i - 1].mv)
+        Some(m[0].mv)
     }
 }
 
@@ -1114,6 +1224,33 @@ const NOMOVE: Move = Move { from: Square::A1, to: Square::A1, promotion: None };
 fn is_noisy_u(b: &Board, m: u16) -> bool {
     let m = unpack(m);
     b.piece_on(m.from).is_some() && is_noisy(b, m)
+}
+
+/// The moves after which the other side can win two points or more.
+fn offers(b: &Board) -> Vec<u16> {
+    let mut l = Vec::new();
+    b.generate_moves(|ms| {
+        for m in ms {
+            if m.promotion.is_some_and(|p| p != Piece::Queen) {
+                continue;
+            }
+            let gain = victim(b, m).map_or(0, |v| VAL[v as usize]) + m.promotion.map_or(0, |_| 850);
+            let mut c = b.clone();
+            c.play_unchecked(m);
+            let theirs = c.colors(b.side_to_move());
+            let mut hit = false;
+            c.generate_moves(|mut r| {
+                r.to &= theirs;
+                hit = r.into_iter().any(|x| see(&c, x, gain + 165));
+                hit
+            });
+            if hit {
+                l.push(pack(m));
+            }
+        }
+        false
+    });
+    l
 }
 
 fn legal(b: &Board, m: u16) -> Option<Move> {

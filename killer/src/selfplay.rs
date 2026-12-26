@@ -142,7 +142,7 @@ pub fn datagen(a: &[String]) {
                         if brave && f.score.abs() < 500 && r.below(3) == 0 {
                             let own: Vec<i32> = pts.iter().map(|p| if black { -p } else { *p }).collect();
                             if sacrifice(&own, &[]).is_none() && own[own.len() - 1] >= -1 {
-                                let t = Taste { black, base: own[own.len() - 1], bonus: 40 + r.below(100) as i32 };
+                                let t = Taste { hungry: false, black, base: own[own.len() - 1], bonus: 40 + r.below(100) as i32 };
                                 m = unpack(run(&mut e, &b, &h, t).mv);
                             }
                         }
@@ -171,7 +171,7 @@ pub fn datagen(a: &[String]) {
 pub fn spsa(a: &[String]) {
     let (path, threads, goal) = (a[0].clone(), a[1].parse::<usize>().unwrap(), a[2].parse::<f64>().unwrap());
     let soft: u64 = a.get(3).and_then(|x| x.parse().ok()).unwrap_or(8000);
-    const FIXED: [usize; 9] = [2, 14, 43, 44, 46, 47, 48, 8, 9];
+    const FIXED: [usize; 14] = [2, 14, 43, 44, 46, 47, 48, 49, 50, 51, 52, 53, 8, 9];
     let tuned: Vec<usize> = (0..KN).filter(|i| !FIXED.contains(i)).collect();
     let mut th: Vec<f64> = DEFAULTS.iter().map(|x| *x as f64).collect();
     let mut n0 = 0u64;
