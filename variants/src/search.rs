@@ -284,7 +284,7 @@ impl Searcher {
                     if let Some(soft) = self.lim.soft {
                         let k = [1.5, 1.2, 1.0, 0.85, 0.75, 0.65][steady.min(5)] * if fell { 1.5 } else { 1.0 };
                         let easy = legal.len() == 1 && d >= 6;
-                        if easy || self.start.elapsed() >= soft.mul_f64(k * 0.6) {
+                        if easy || self.start.elapsed() >= soft.mul_f64(k * (0.6 + knob(1) as f64 / 100.0)) {
                             break;
                         }
                     }
@@ -364,9 +364,6 @@ impl Searcher {
     }
 
     fn fixed(&self, raw: i32, at: &[usize; 4]) -> i32 {
-        if knob(1) != 0 {
-            return raw;
-        }
         let sum = self.fix[at[0]] as i32 + self.fix[at[1]] as i32 + self.fix[at[2]] as i32 + self.fix[at[3]] as i32;
         (raw + sum / 128).clamp(-WON + 1000, WON - 1000)
     }
@@ -485,7 +482,7 @@ impl Searcher {
         let sharp = matches!(v, Atomic | Crazyhouse | ThreeCheck | KingOfTheHill | RacingKings) as i32;
 
         if !pv_node && calm && skip.is_null() && beta.abs() < WON {
-            if depth <= 6 && eval - (90 + 40 * sharp + knob(5)) * (depth - improving as i32).max(0) >= beta && eval < WON {
+            if depth <= 6 && eval - (90 + 40 * sharp) * (depth - improving as i32).max(0) >= beta && eval < WON {
                 return eval;
             }
             if depth <= 3 && eval + 250 + (200 + 100 * sharp) * depth <= alpha {
@@ -516,7 +513,7 @@ impl Searcher {
         }
         // a capture that already wins a lot at a lower depth is good enough
         let high = beta + 180 + 70 * sharp;
-        if knob(4) == 0 && !pv_node && calm && skip.is_null() && depth >= 5 && beta.abs() < WON - 2000 && !hit.is_some_and(|h| h.depth >= depth - 3 && h.score < high) {
+        if !pv_node && calm && skip.is_null() && depth >= 5 && beta.abs() < WON - 2000 && !hit.is_some_and(|h| h.depth >= depth - 3 && h.score < high) {
             let mut l = List::new();
             p.moves(&mut l, true);
             let mut sc = [0i32; 512];
@@ -616,12 +613,12 @@ impl Searcher {
             let noisy = Self::is_capture(p, m) || m.promo().is_some();
             // late quiet moves are skipped before the board is even set up
             if !root && !noisy && depth <= 5 && best > -WON && calm && ord < 8_000_000 && !maybe_check(p, m) {
-                let lim = (4 + depth * depth) as usize * (2 + 2 * (v == Crazyhouse) as usize + knob(6) as usize) / 2 / if improving { 1 } else { 2 };
+                let lim = (4 + depth * depth) as usize * (1 + (v == Crazyhouse) as usize) / if improving { 1 } else { 2 };
                 if count >= lim.max(4) {
                     enough = true;
                     continue;
                 }
-                if ord < -3500 * depth && knob(2) == 0 || fair + 120 + knob(13) + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha {
+                if ord < -3500 * depth || fair + 120 + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha {
                     continue;
                 }
             }
@@ -634,11 +631,11 @@ impl Searcher {
             let gives = c.check;
             let safe_to_prune = !root && best > -WON && !gives && calm;
             if safe_to_prune && !noisy {
-                let lim = (4 + depth * depth) as usize * (2 + 2 * (v == Crazyhouse) as usize + knob(6) as usize) / 2 / if improving { 1 } else { 2 };
+                let lim = (4 + depth * depth) as usize * (1 + (v == Crazyhouse) as usize) / if improving { 1 } else { 2 };
                 if depth <= 5 && count > lim.max(4) {
                     continue;
                 }
-                if depth <= 5 && fair + 120 + knob(13) + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha && ord < 8_000_000 {
+                if depth <= 5 && fair + 120 + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha && ord < 8_000_000 {
                     continue;
                 }
                 if depth <= 5 && v != Atomic && love == 0 && see(p, m) < -60 * depth {
@@ -659,7 +656,7 @@ impl Searcher {
             };
 
             let mut ext = 0;
-            if gives && ply < 2 * self.lim.depth.min(30) as usize && (depth <= 4 || knob(9) != 0 || see(p, m) >= 0) {
+            if gives && ply < 2 * self.lim.depth.min(30) as usize && (depth <= 4 || see(p, m) >= 0) {
                 ext = 1;
             } else if l.n == 1 {
                 ext = 1;
@@ -674,10 +671,10 @@ impl Searcher {
                             return 0;
                         }
                         if s < sbeta {
-                            ext = 1 + (!pv_node && s < sbeta - 30 && ply as i32 <= 2 * self.lim.depth.min(30) && knob(3) == 0) as i32;
+                            ext = 1 + (!pv_node && s < sbeta - 30 && ply as i32 <= 2 * self.lim.depth.min(30)) as i32;
                         } else if s >= beta && s.abs() < WON {
                             return s;
-                        } else if h.score >= beta && knob(3) == 0 {
+                        } else if h.score >= beta {
                             ext = -1;
                         }
                     }
@@ -702,7 +699,7 @@ impl Searcher {
                     if !noisy {
                         r -= (ord.clamp(-20000, 20000)) / 9000;
                     }
-                    r += (m.drop().is_some() && !gives && zone >> m.to() & 1 == 0) as i32 - (knob(12) != 0 && m.drop().is_some()) as i32;
+                    r += (m.drop().is_some() && !gives && zone >> m.to() & 1 == 0) as i32;
                     if v == Antichess || p.check {
                         r -= 1;
                     }
@@ -829,7 +826,7 @@ impl Searcher {
         }
         let us = p.stm;
         // a third check wins at once
-        if v == ThreeCheck && knob(8) == 0 && p.checks[us] == 2 && has_check(p, us) && p.legal_moves().into_iter().any(|m| maybe_check(p, m) && p.make(m).check) {
+        if v == ThreeCheck && p.checks[us] == 2 && has_check(p, us) && p.legal_moves().into_iter().any(|m| maybe_check(p, m) && p.make(m).check) {
             return MATE - ply as i32 - 1;
         }
         // a king one step from winning
@@ -879,7 +876,7 @@ impl Searcher {
                 return best;
             }
             alpha = alpha.max(best);
-            let checks = q == 0 && (v == ThreeCheck || false);
+            let checks = q == 0 && v == ThreeCheck;
             p.moves(&mut l, !checks);
         }
         if best >= beta {
@@ -1024,11 +1021,11 @@ fn team(pool: &mut [Searcher], p: &Pos, before: &[u64], lim: Limits, taste: Tast
 fn price(best: i32, given: i32, sure: bool) -> bool {
     if best > WON {
         // a forced win may take a detour, but only for a sacrifice that is one
-        return if sure { given >= 500 } else { given > WON && best - given <= 2 };
+        return if sure { given >= 400 } else { given > WON && best - given <= 2 };
     }
     // near equality it has to be nearly as good; in a won game the game only has to stay won
-    let near = if sure { 40 + knob(10) } else { 15 };
-    given >= best - near && given >= -60 || given >= 300 + knob(11) && given * 100 >= best * 45
+    let near = if sure { 40 } else { 15 };
+    given >= best - near && given >= -60 || given >= 250 && given * 100 >= best * 40
 }
 
 /// The engine's move: the best one, or - as long as the game has not had a real sacrifice yet - a
@@ -1056,7 +1053,7 @@ pub fn go_threads(pool: &mut [Searcher], p: &Pos, before: &[u64], mut lim: Limit
     }
     // the look: a few goes, leaving out sacrifices that turn out to be none
     let mut left = gifts;
-    let end_time = whole.hard.map(|h| whole.soft.map_or(h, |s| t0.elapsed() + s.mul_f64(0.3)).min(h));
+    let end_time = whole.hard.map(|h| whole.soft.map_or(h, |s| t0.elapsed() + s.mul_f64(if f.score >= 300 { 0.4 } else { 0.3 })).min(h));
     let mut spare = None;
     for go in 0..5 {
         let now = t0.elapsed();

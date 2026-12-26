@@ -143,8 +143,7 @@ struct Set {
     all: Vec<Row>,
 }
 
-/// Training copy of the network; `first` has a shared part at the end that every kind of king
-/// position gets on top of its own (folded in when saved).
+/// Training copy of the features' amounts and the network.
 #[derive(Clone)]
 struct Model {
     feats: Vec<[f32; 2]>,
@@ -155,37 +154,26 @@ struct Model {
 }
 impl Model {
     fn zero(v: Variant) -> Model {
-        Model { feats: vec![[0.0; 2]; eval::NW], first: vec![[0.0; H]; net::rows(v) + shared(v)], bias: [0.0; H], out: vec![[[0.0; H]; 2]; net::outputs(v)], out_bias: vec![0.0; net::outputs(v)] }
+        Model { feats: vec![[0.0; 2]; eval::NW], first: vec![[0.0; H]; net::rows(v)], bias: [0.0; H], out: vec![[[0.0; H]; 2]; net::outputs(v)], out_bias: vec![0.0; net::outputs(v)] }
     }
     fn flat(&mut self) -> [&mut [f32]; 5] {
         [self.feats.as_flattened_mut(), self.first.as_flattened_mut(), &mut self.bias, self.out.as_flattened_mut().as_flattened_mut(), &mut self.out_bias]
     }
-    fn bytes(&self, v: Variant) -> Vec<u8> {
+    fn bytes(&self) -> Vec<u8> {
         let mut b = eval::to_bytes(&self.feats);
         let mut put = |x: f32, scale: f32| b.extend(((x * scale).round().clamp(-32000.0, 32000.0) as i16).to_le_bytes());
-        let kinds = net::king_kinds(v);
-        for i in 0..net::rows(v) {
-            for h in 0..H {
-                let s = if kinds > 1 && i < kinds * 768 { self.first[net::rows(v) + i % 768][h] } else { 0.0 };
-                put(self.first[i][h] + s, net::QA as f32);
-            }
-        }
+        self.first.as_flattened().iter().for_each(|&x| put(x, net::QA as f32));
         self.bias.iter().for_each(|&x| put(x, net::QA as f32));
         self.out.as_flattened().as_flattened().iter().for_each(|&x| put(x.clamp(-1.98, 1.98), net::QB as f32));
         self.out_bias.iter().for_each(|&x| put(x.clamp(-1.9, 1.9), (net::QA * net::QB) as f32));
         b
     }
 }
-fn shared(v: Variant) -> usize {
-    if net::king_kinds(v) > 1 { 768 } else { 0 }
-}
 
 impl Set {
     /// What the model says (as a chance to win for the side to move); with `g`, adds the
     /// gradient and returns the squared error.
-    fn step(&self, v: Variant, m: &Model, r: &Row, g: Option<&mut Model>) -> f32 {
-        let kinds = net::king_kinds(v);
-        let extra = net::rows(v);
+    fn step(&self, m: &Model, r: &Row, g: Option<&mut Model>) -> f32 {
         let sign = if r.white { 1.0 } else { -1.0 };
         let mut hand = 0.0;
         for &(i, n) in &self.feats[r.feats.0 as usize..r.feats.1 as usize] {
@@ -199,12 +187,6 @@ impl Set {
                 let w = &m.first[i as usize];
                 for h in 0..H {
                     a[h] += w[h];
-                }
-                if kinds > 1 && (i as usize) < kinds * 768 {
-                    let w = &m.first[extra + i as usize % 768];
-                    for h in 0..H {
-                        a[h] += w[h];
-                    }
                 }
             }
         }
@@ -244,12 +226,6 @@ impl Set {
                     for h in 0..H {
                         w[h] += back[h];
                     }
-                    if kinds > 1 && (i as usize) < kinds * 768 {
-                        let w = &mut g.first[extra + i as usize % 768];
-                        for h in 0..H {
-                            w[h] += back[h];
-                        }
-                    }
                 }
             }
         }
@@ -258,13 +234,13 @@ impl Set {
 }
 
 /// Trains features and network together. Settings: LAM (weight of the game result in the target),
-/// EPOCHS, TRAIN_THREADS.
+/// TD (how far scores are blended with later ones), WD (weight decay), LR, EPOCHS, TRAIN_THREADS.
 pub fn tune(a: &[String]) {
     let v = Variant::from_name(&a[0]).expect("variant");
     let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
-    let (lam, epochs, threads) = (env("LAM", 0.5), env("EPOCHS", 16.0) as usize, env("TRAIN_THREADS", 2.0) as usize);
-    let (wd, rate) = (env("WD", 0.1), env("LR", 0.002));
-    let td = env("TD", 0.0);
+    let (lam, epochs, threads) = (env("LAM", 0.2), env("EPOCHS", 8.0) as usize, env("TRAIN_THREADS", 2.0) as usize);
+    let (wd, rate) = (env("WD", 3.0), env("LR", 0.002));
+    let td = env("TD", 0.8);
     let mut set = Set { feats: vec![], rows: vec![], all: vec![] };
     let mut test: Vec<Row> = vec![];
     for file in &a[2..] {
@@ -317,12 +293,12 @@ pub fn tune(a: &[String]) {
     m.first.as_flattened_mut().iter_mut().for_each(|x| *x = small(0.08));
     m.bias.iter_mut().for_each(|x| *x = 0.2 + small(0.2));
     m.out.as_flattened_mut().as_flattened_mut().iter_mut().for_each(|x| *x = small(0.02));
-    let loss = |m: &Model| test.iter().map(|r| set.step(v, m, r, None) as f64).sum::<f64>() / test.len() as f64;
+    let loss = |m: &Model| test.iter().map(|r| set.step(m, r, None) as f64).sum::<f64>() / test.len() as f64;
     let halves = |m: &Model| {
         let mut e = [0f64; 2];
         for r in &test {
             for i in 0..2 {
-                e[i] += set.step(v, m, &Row { target: r.parts[i], feats: r.feats, rows: r.rows, out: r.out, phase: r.phase, white: r.white, parts: r.parts }, None) as f64;
+                e[i] += set.step(m, &Row { target: r.parts[i], feats: r.feats, rows: r.rows, out: r.out, phase: r.phase, white: r.white, parts: r.parts }, None) as f64;
             }
         }
         format!("(against results {:.5}, scores {:.5})", e[0] / test.len() as f64, e[1] / test.len() as f64)
@@ -348,7 +324,7 @@ pub fn tune(a: &[String]) {
                     s.spawn(move || {
                         g.flat().into_iter().for_each(|x| x.fill(0.0));
                         for &i in part {
-                            set.step(v, m, &set.all[i as usize], Some(g));
+                            set.step(m, &set.all[i as usize], Some(g));
                         }
                     });
                 }
@@ -388,5 +364,5 @@ pub fn tune(a: &[String]) {
         println!("  epoch {} test error {:.5}  {:.0} s", ep + 1, l, t0.elapsed().as_secs_f32());
     }
     println!("  kept {:.5} {} (features alone {plain:.5}); piece values {:?}", best.0, halves(&best.1), best.1.feats[..6].iter().map(|x| [x[0] as i32, x[1] as i32]).collect::<Vec<_>>());
-    std::fs::write(&a[1], best.1.bytes(v)).unwrap();
+    std::fs::write(&a[1], best.1.bytes()).unwrap();
 }

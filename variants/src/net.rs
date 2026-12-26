@@ -15,28 +15,16 @@ pub const QB: i32 = 64;
 /// Centipawns for an output of one.
 pub const SCALE: f32 = 400.0;
 
-/// How many kinds of king position the first layer tells apart.
-pub fn king_kinds(v: Variant) -> usize {
-    if crate::search::knob(7) == 0 {
-        return 1;
-    }
-    match v {
-        Antichess | Horde => 1,
-        _ => 4,
-    }
-}
-
 /// The horde and the pieces are different armies and get rows of their own.
 pub fn armies(v: Variant) -> usize {
     1 + (v == Horde) as usize
 }
 
-pub fn army_rows(v: Variant) -> usize {
-    king_kinds(v) * 768 + EXTRA
-}
+/// Rows of one army: pieces on squares, then the extras.
+const ARMY: usize = 768 + EXTRA;
 
 pub fn rows(v: Variant) -> usize {
-    armies(v) * army_rows(v)
+    armies(v) * ARMY
 }
 
 /// How many kinds of position have an output layer of their own.
@@ -61,46 +49,38 @@ pub fn output(p: &Pos) -> usize {
     }
 }
 
-/// How side `c` looks at the board: what to xor squares with, and its kind of king position.
+/// How side `c` looks at the board: what to xor squares with.
 #[inline(always)]
-pub fn view(p: &Pos, c: usize) -> (usize, usize) {
+pub fn view(p: &Pos, c: usize) -> usize {
     // (racing kings: both armies run the same way)
     let turn = if c == 1 && p.v != RacingKings { 56 } else { 0 };
-    let Some(k) = (if p.v == Antichess { None } else { p.king(c) }) else { return (turn, 0) };
-    // the king is always seen on the left half
-    let turn = if k & 7 > 3 { turn ^ 7 } else { turn };
-    if king_kinds(p.v) == 1 {
-        return (turn, 0);
+    match p.king(c) {
+        // the king is always seen on the left half
+        Some(k) if p.v != Antichess && k & 7 > 3 => turn ^ 7,
+        _ => turn,
     }
-    let k = k ^ turn;
-    let (f, r) = (k & 7, k >> 3);
-    let kind = match p.v {
-        RacingKings => r / 2,
-        _ => if r == 0 { (f > 1) as usize } else if r == 1 { 2 } else { 3 },
-    };
-    (turn, kind)
 }
 
 #[inline(always)]
-fn row(kind: usize, mine: bool, q: usize, s: usize) -> usize {
-    kind * 768 + (!mine) as usize * 384 + q * 64 + s
+fn row(mine: bool, q: usize, s: usize) -> usize {
+    (!mine) as usize * 384 + q * 64 + s
 }
 #[inline(always)]
 fn base(v: Variant, c: usize) -> usize {
-    if v == Horde && c == 1 { army_rows(v) } else { 0 }
+    if v == Horde && c == 1 { ARMY } else { 0 }
 }
 
 /// Every active row of side `c`'s view (for training).
 pub fn active(p: &Pos, c: usize, mut f: impl FnMut(usize)) {
-    let (turn, kind) = view(p, c);
+    let turn = view(p, c);
     let b = base(p.v, c);
     for side in 0..2 {
         for q in 0..6 {
             for s in Bits(p.by[side][q]) {
-                f(b + row(kind, side == c, q, s ^ turn));
+                f(b + row(side == c, q, s ^ turn));
             }
         }
-        let x = b + king_kinds(p.v) * 768;
+        let x = b + 768;
         for q in 0..5 {
             for n in 0..p.pocket[side][q].min(8) as usize {
                 f(x + (side != c) as usize * 40 + q * 8 + n);
@@ -163,14 +143,14 @@ impl Memory {
         if self.v != Some(p.v) {
             self.v = Some(p.v);
             let empty = Sum { acc: n.bias, by: [[0; 6]; 2], pocket: [[0; 5]; 2], checks: [0; 2] };
-            self.sums = vec![empty; 2 * 2 * king_kinds(p.v)];
+            self.sums = vec![empty; 4];
         }
         let o = output(p);
         let mut x = n.out_bias[o] * QA;
         for c in 0..2 {
-            let (turn, kind) = view(p, c);
-            let s = &mut self.sums[(c * 2 + (turn & 7 != 0) as usize) * king_kinds(p.v) + kind];
-            s.follow(p, n, c, turn, kind);
+            let turn = view(p, c);
+            let s = &mut self.sums[c * 2 + (turn & 7 != 0) as usize];
+            s.follow(p, n, c, turn);
             x += flow(&s.acc, &n.out[o][(c != p.stm) as usize]);
         }
         // x is out * QA * QA * QB
@@ -203,7 +183,7 @@ fn minus(a: &mut [i16; H], b: &[i16; H]) {
 
 impl Sum {
     #[inline(always)]
-    fn follow(&mut self, p: &Pos, n: &Brain, c: usize, turn: usize, kind: usize) {
+    fn follow(&mut self, p: &Pos, n: &Brain, c: usize, turn: usize) {
         let b = base(p.v, c);
         for side in 0..2 {
             for q in 0..6 {
@@ -212,16 +192,16 @@ impl Sum {
                     continue;
                 }
                 for s in Bits(new & !old) {
-                    plus(&mut self.acc, &n.first[b + row(kind, side == c, q, s ^ turn)]);
+                    plus(&mut self.acc, &n.first[b + row(side == c, q, s ^ turn)]);
                 }
                 for s in Bits(old & !new) {
-                    minus(&mut self.acc, &n.first[b + row(kind, side == c, q, s ^ turn)]);
+                    minus(&mut self.acc, &n.first[b + row(side == c, q, s ^ turn)]);
                 }
                 self.by[side][q] = new;
             }
         }
         if p.v == Crazyhouse && self.pocket != p.pocket {
-            let x = b + king_kinds(p.v) * 768;
+            let x = b + 768;
             for side in 0..2 {
                 for q in 0..5 {
                     let (old, new) = (self.pocket[side][q].min(8) as usize, p.pocket[side][q].min(8) as usize);
@@ -237,7 +217,7 @@ impl Sum {
             self.pocket = p.pocket;
         }
         if p.v == ThreeCheck && self.checks != p.checks {
-            let x = b + king_kinds(p.v) * 768 + 80;
+            let x = b + 768 + 80;
             for side in 0..2 {
                 let (old, new) = (self.checks[side].min(2) as usize, p.checks[side].min(2) as usize);
                 for i in old..new {
