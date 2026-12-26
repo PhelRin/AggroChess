@@ -251,3 +251,43 @@ impl Sum {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sums reached step by step equal the ones worked out from nothing.
+    #[test]
+    fn small_steps_add_up() {
+        for v in VARIANTS {
+            let mut r = 88172645463325252u64;
+            let mut next = |n: usize| {
+                r ^= r << 13;
+                r ^= r >> 7;
+                r ^= r << 17;
+                (r >> 20) as usize % n
+            };
+            let mut arr = || std::array::from_fn(|_| next(41) as i16 - 20);
+            let b = Brain { first: (0..rows(v)).map(|_| arr()).collect(), bias: arr(), out: (0..outputs(v)).map(|_| [arr(), arr()]).collect(), out_bias: vec![7; outputs(v)] };
+            let mut mem = Memory::new();
+            for _ in 0..12 {
+                let mut p = Pos::start(v);
+                for _ in 0..120 {
+                    let l = p.legal_moves();
+                    if l.is_empty() || p.variant_end().is_some() {
+                        break;
+                    }
+                    p = p.make(l[next(l.len())]);
+                    let mut x = b.out_bias[output(&p)] * QA;
+                    for c in 0..2 {
+                        let mut acc = b.bias;
+                        active(&p, c, |i| plus(&mut acc, &b.first[i]));
+                        x += flow(&acc, &b.out[output(&p)][(c != p.stm) as usize]);
+                    }
+                    let want = (x as i64 * SCALE as i64 / (QA * QA * QB) as i64) as i32;
+                    assert_eq!(mem.eval(&p, &b), want, "{} {}", v.uci(), p.fen());
+                }
+            }
+        }
+    }
+}

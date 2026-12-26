@@ -264,11 +264,29 @@ pub fn tune(a: &[String]) {
     let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
     let (lam, epochs, threads) = (env("LAM", 0.5), env("EPOCHS", 16.0) as usize, env("TRAIN_THREADS", 2.0) as usize);
     let (wd, rate) = (env("WD", 0.1), env("LR", 0.002));
+    let td = env("TD", 0.0);
     let mut set = Set { feats: vec![], rows: vec![], all: vec![] };
     let mut test: Vec<Row> = vec![];
     for file in &a[2..] {
         let text = std::fs::read_to_string(file).unwrap();
         let lines: Vec<&str> = text.lines().collect();
+        // what the search said a little later in the same game knows more than what it says now:
+        // each score is blended with the ones that follow, down to the result
+        let ply = |fen: &str| { let f: Vec<&str> = fen.split(' ').collect(); f.last().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0) * 2 + (f.get(1) == Some(&"b")) as i32 };
+        let mut later: Vec<f32> = vec![0.0; lines.len()];
+        let mut next: Option<(i32, f32)> = None;
+        for (at, l) in lines.iter().enumerate().rev() {
+            let x: Vec<&str> = l.split('|').collect();
+            if x.len() != 3 || x[2].is_empty() {
+                continue;
+            }
+            let (n, now, res) = (ply(x[0]), sig(x[1].parse::<f32>().unwrap()), x[2].parse::<f32>().unwrap() / 2.0);
+            later[at] = match next {
+                Some((m, v)) if m > n => { let g = td.powi((m - n).min(20)); (1.0 - g) * now + g * v }
+                _ => (1.0 - td) * now + td * res, // the last one of its game
+            };
+            next = Some((n, later[at]));
+        }
         for (at, l) in lines.iter().enumerate() {
             let x: Vec<&str> = l.split('|').collect();
             if x.len() != 3 || x[2].is_empty() {
@@ -285,7 +303,7 @@ pub fn tune(a: &[String]) {
                 net::active(&p, side, |r| set.rows.push(r as u16));
                 rows[i] = (s, set.rows.len() as u32);
             }
-            let t = lam * x[2].parse::<f32>().unwrap() / 2.0 + (1.0 - lam) * sig(x[1].parse::<f32>().unwrap());
+            let t = lam * x[2].parse::<f32>().unwrap() / 2.0 + (1.0 - lam) * later[at];
             let r = Row { feats: (s, set.feats.len() as u32), rows, out: net::output(&p) as u8, phase: eval::phase(&p) as f32 / 24.0, white: p.stm == 0, target: if p.stm == 0 { t } else { 1.0 - t }, parts: [x[2].parse::<f32>().unwrap() / 2.0, sig(x[1].parse::<f32>().unwrap())].map(|t| if p.stm == 0 { t } else { 1.0 - t }) };
             // whole games at the end of each file are kept aside for the test
             if at > lines.len() * 24 / 25 { test.push(r) } else { set.all.push(r) }

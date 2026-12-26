@@ -485,7 +485,7 @@ impl Searcher {
         let sharp = matches!(v, Atomic | Crazyhouse | ThreeCheck | KingOfTheHill | RacingKings) as i32;
 
         if !pv_node && calm && skip.is_null() && beta.abs() < WON {
-            if depth <= 6 && eval - (90 + 40 * sharp) * (depth - improving as i32).max(0) >= beta && eval < WON {
+            if depth <= 6 && eval - (90 + 40 * sharp + knob(5)) * (depth - improving as i32).max(0) >= beta && eval < WON {
                 return eval;
             }
             if depth <= 3 && eval + 250 + (200 + 100 * sharp) * depth <= alpha {
@@ -616,12 +616,12 @@ impl Searcher {
             let noisy = Self::is_capture(p, m) || m.promo().is_some();
             // late quiet moves are skipped before the board is even set up
             if !root && !noisy && depth <= 5 && best > -WON && calm && ord < 8_000_000 && !maybe_check(p, m) {
-                let lim = (4 + depth * depth) as usize * (1 + (v == Crazyhouse) as usize) / if improving { 1 } else { 2 };
+                let lim = (4 + depth * depth) as usize * (2 + 2 * (v == Crazyhouse) as usize + knob(6) as usize) / 2 / if improving { 1 } else { 2 };
                 if count >= lim.max(4) {
                     enough = true;
                     continue;
                 }
-                if ord < -3500 * depth && knob(2) == 0 || fair + 120 + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha {
+                if ord < -3500 * depth && knob(2) == 0 || fair + 120 + knob(13) + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha {
                     continue;
                 }
             }
@@ -634,11 +634,11 @@ impl Searcher {
             let gives = c.check;
             let safe_to_prune = !root && best > -WON && !gives && calm;
             if safe_to_prune && !noisy {
-                let lim = (4 + depth * depth) as usize * (1 + (v == Crazyhouse) as usize) / if improving { 1 } else { 2 };
+                let lim = (4 + depth * depth) as usize * (2 + 2 * (v == Crazyhouse) as usize + knob(6) as usize) / 2 / if improving { 1 } else { 2 };
                 if depth <= 5 && count > lim.max(4) {
                     continue;
                 }
-                if depth <= 5 && fair + 120 + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha && ord < 8_000_000 {
+                if depth <= 5 && fair + 120 + knob(13) + 60 * sharp + (110 + 40 * sharp + 60 * (v == Crazyhouse) as i32) * depth <= alpha && ord < 8_000_000 {
                     continue;
                 }
                 if depth <= 5 && v != Atomic && love == 0 && see(p, m) < -60 * depth {
@@ -659,7 +659,7 @@ impl Searcher {
             };
 
             let mut ext = 0;
-            if gives && ply < 2 * self.lim.depth.min(30) as usize && (depth <= 4 || see(p, m) >= 0) {
+            if gives && ply < 2 * self.lim.depth.min(30) as usize && (depth <= 4 || knob(9) != 0 || see(p, m) >= 0) {
                 ext = 1;
             } else if l.n == 1 {
                 ext = 1;
@@ -702,7 +702,7 @@ impl Searcher {
                     if !noisy {
                         r -= (ord.clamp(-20000, 20000)) / 9000;
                     }
-                    r += (m.drop().is_some() && !gives && zone >> m.to() & 1 == 0) as i32;
+                    r += (m.drop().is_some() && !gives && zone >> m.to() & 1 == 0) as i32 - (knob(12) != 0 && m.drop().is_some()) as i32;
                     if v == Antichess || p.check {
                         r -= 1;
                     }
@@ -879,7 +879,7 @@ impl Searcher {
                 return best;
             }
             alpha = alpha.max(best);
-            let checks = q == 0 && (v == ThreeCheck || (v == Crazyhouse && knob(5) != 0) || (matches!(v, KingOfTheHill | Atomic) && knob(6) != 0));
+            let checks = q == 0 && (v == ThreeCheck || false);
             p.moves(&mut l, !checks);
         }
         if best >= beta {
@@ -1051,7 +1051,7 @@ pub fn go_threads(pool: &mut [Searcher], p: &Pos, before: &[u64], mut lim: Limit
         }
     }
     let f = team(pool, p, before, lim, taste, out);
-    if gifts.is_empty() || gifts.contains(&f.best) || f.score < -150 || pool[0].stop.load(Relaxed) {
+    if gifts.is_empty() || gifts.contains(&f.best) || f.score < -150 || f.score >= MATE - 1 || pool[0].stop.load(Relaxed) {
         return f;
     }
     // the look: a few goes, leaving out sacrifices that turn out to be none

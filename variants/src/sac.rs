@@ -104,3 +104,63 @@ pub fn goes_through(p: &Pos, line: &[Move]) -> Option<bool> {
     }
     seen
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn play(v: Variant, fen: &str, moves: &str) -> (Pos, Vec<(Pos, Move)>) {
+        let mut p = if fen.is_empty() { Pos::start(v) } else { Pos::from_fen(v, fen).unwrap() };
+        let mut h = vec![];
+        for s in moves.split_whitespace() {
+            let m = p.parse_move(s).unwrap_or_else(|| panic!("{s}"));
+            h.push((p.clone(), m));
+            p = p.make(m);
+        }
+        (p, h)
+    }
+
+    #[test]
+    fn a_piece_given_up_for_good() {
+        // Bxf7+ for a pawn: open at first, done when the piece is still gone three turns later
+        let (p, h) = play(KingOfTheHill, "", "e2e4 e7e5 f1c4 b8c6 c4f7 e8f7");
+        assert_eq!(story(&p, &h), Story::Open);
+        let (p, h) = play(KingOfTheHill, "", "e2e4 e7e5 f1c4 b8c6 c4f7 e8f7 g1f3 g8f6 a2a3 a7a6");
+        assert_eq!(story(&p, &h), Story::Done);
+        // the other side has given nothing
+        let (p, h) = play(KingOfTheHill, "", "e2e4 e7e5 f1c4 b8c6 c4f7 e8f7 g1f3 g8f6 a2a3 a7a6 b2b3");
+        assert_eq!(story(&p, &h), Story::Owed);
+    }
+
+    #[test]
+    fn a_trade_is_no_sacrifice() {
+        let (p, h) = play(ThreeCheck, "", "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5c6 d7c6 b1c3 c8g4 h2h3 g4f3 d1f3 g8f6");
+        assert_eq!(story(&p, &h), Story::Owed);
+        // ... and neither is a piece that is won back
+        let (p, h) = play(ThreeCheck, "", "e2e4 b8c6 b1c3 g8f6 d2d4 f6e4 c3e4 d7d5 a2a3 d5e4 b2b3");
+        assert_eq!(story(&p, &h), Story::Owed);
+    }
+
+    #[test]
+    fn offers_are_seen() {
+        let (p, _) = play(KingOfTheHill, "", "e2e4 e7e5 f1c4 b8c6");
+        let m = |s: &str| p.parse_move(s).unwrap();
+        assert!(offers(&p, m("c4f7")));
+        assert!(offers(&p, m("d1h5")) == false, "the queen is safe on h5");
+        assert!(offers(&p, m("d1g4")) == false, "d7d5 is no capture");
+        assert!(offers(&p, m("c4a6")));
+        assert!(!offers(&p, m("g1f3")));
+    }
+
+    #[test]
+    fn lines_are_followed() {
+        let (p, _) = play(KingOfTheHill, "", "e2e4 e7e5 f1c4 b8c6");
+        let line = |s: &str| {
+            let mut q = p.clone();
+            s.split_whitespace().map(|m| { let m = q.parse_move(m).unwrap(); q = q.make(m); m }).collect::<Vec<_>>()
+        };
+        assert_eq!(goes_through(&p, &line("c4f7 e8f7 g1f3 g8f6 a2a3")), Some(true));
+        assert_eq!(goes_through(&p, &line("c4f7 e8e7 f7g8")), None);
+        assert_eq!(goes_through(&p, &line("c4a6 c6b4")), None);
+    }
+}
