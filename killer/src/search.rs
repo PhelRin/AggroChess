@@ -632,7 +632,7 @@ impl Searcher {
             if !PV && h.depth >= depth && b.halfmove_clock() < 90 && (h.bound == EXACT || h.bound == LOWER && h.score >= beta || h.bound == UPPER && h.score <= alpha) {
                 if h.score >= beta && ttmv != 0 {
                     let m = unpack(ttmv);
-                    if b.piece_on(m.from).is_some_and(|_| b.colors(b.side_to_move()).has(m.from)) && !is_noisy(b, m) {
+                    if on(b, m.from).is_some_and(|_| b.colors(b.side_to_move()).has(m.from)) && !is_noisy(b, m) {
                         let pt = self.pt(b, m);
                         let bonus = (self.k[32] * depth - self.k[33]).min(self.k[34]) / 2;
                         let thr = attacks(b, !b.side_to_move())[3];
@@ -1164,7 +1164,7 @@ impl Searcher {
 
     #[inline]
     fn pt(&self, b: &Board, m: Move) -> usize {
-        (b.side_to_move() as usize * 6 + b.piece_on(m.from).unwrap() as usize) * 64 + m.to as usize
+        (b.side_to_move() as usize * 6 + on(b, m.from).unwrap() as usize) * 64 + m.to as usize
     }
 
     #[inline]
@@ -1313,7 +1313,7 @@ const NOMOVE: Move = Move { from: Square::A1, to: Square::A1, promotion: None };
 
 fn is_noisy_u(b: &Board, m: u16) -> bool {
     let m = unpack(m);
-    b.piece_on(m.from).is_some() && is_noisy(b, m)
+    on(b, m.from).is_some() && is_noisy(b, m)
 }
 
 /// The moves after which the other side can win two points or more.
@@ -1373,7 +1373,7 @@ fn bare(b: &Board) -> bool {
 }
 
 pub fn show(b: &Board, m: Move, chess960: bool) -> String {
-    if !chess960 && b.piece_on(m.from) == Some(Piece::King) && is_castle(b, m) {
+    if !chess960 && on(b, m.from) == Some(Piece::King) && is_castle(b, m) {
         let f = if m.to.file() > m.from.file() { File::G } else { File::C };
         return format!("{}{}", m.from, Square::new(f, m.from.rank()));
     }

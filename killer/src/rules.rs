@@ -5,6 +5,16 @@ use cozy_chess::*;
 
 pub const VAL: [i32; 6] = [100, 310, 330, 500, 950, 0];
 
+/// The piece on a square, without a chain of unpredictable branches.
+#[inline(always)]
+pub fn on(b: &Board, s: Square) -> Option<Piece> {
+    if !b.occupied().has(s) {
+        return None;
+    }
+    let at = |p: Piece| (b.pieces(p).0 >> s as u32 & 1) as usize;
+    Some(Piece::index(at(Piece::Knight) + 2 * at(Piece::Bishop) + 3 * at(Piece::Rook) + 4 * at(Piece::Queen) + 5 * at(Piece::King)))
+}
+
 pub fn pack(m: Move) -> u16 {
     (m.from as u16) | (m.to as u16) << 6 | m.promotion.map_or(0, |p| p as u16) << 12
 }
@@ -25,7 +35,7 @@ pub fn victim(b: &Board, m: Move) -> Option<Piece> {
     if is_castle(b, m) {
         return None;
     }
-    b.piece_on(m.to).or_else(|| (m.from.file() != m.to.file() && b.pieces(Piece::Pawn).has(m.from)).then_some(Piece::Pawn))
+    on(b, m.to).or_else(|| (m.from.file() != m.to.file() && b.pieces(Piece::Pawn).has(m.from)).then_some(Piece::Pawn))
 }
 
 #[inline]
@@ -35,14 +45,14 @@ pub fn is_noisy(b: &Board, m: Move) -> bool {
 
 pub fn changes(b: &Board, m: Move) -> Changes {
     let us = b.side_to_move();
-    let p = b.piece_on(m.from).unwrap();
+    let p = on(b, m.from).unwrap();
     let c = |color, piece, sq| Some(Change { color, piece, sq });
     if is_castle(b, m) {
         let (k, r) = if m.to.file() > m.from.file() { (File::G, File::F) } else { (File::C, File::D) };
         let rank = m.from.rank();
         return Changes { add: [c(us, Piece::King, Square::new(k, rank)), c(us, Piece::Rook, Square::new(r, rank))], sub: [c(us, Piece::King, m.from), c(us, Piece::Rook, m.to)] };
     }
-    let taken = match b.piece_on(m.to) {
+    let taken = match on(b, m.to) {
         Some(v) => c(!us, v, m.to),
         None if p == Piece::Pawn && m.from.file() != m.to.file() => c(!us, Piece::Pawn, Square::new(m.to.file(), m.from.rank())),
         None => None,
@@ -80,7 +90,7 @@ pub fn see(b: &Board, m: Move, goal: i32) -> bool {
     if is_castle(b, m) {
         return goal <= 0;
     }
-    let mut p = b.piece_on(m.from).unwrap();
+    let mut p = on(b, m.from).unwrap();
     let vic = victim(b, m);
     let mut bal = vic.map_or(0, |v| VAL[v as usize]) - goal;
     if let Some(q) = m.promotion {
@@ -95,7 +105,7 @@ pub fn see(b: &Board, m: Move, goal: i32) -> bool {
         return true;
     }
     let mut occ = (b.occupied() & !m.from.bitboard()) | m.to.bitboard();
-    if vic.is_some() && b.piece_on(m.to).is_none() {
+    if vic.is_some() && on(b, m.to).is_none() {
         occ &= !Square::new(m.to.file(), m.from.rank()).bitboard();
     }
     let diag = b.pieces(Piece::Bishop) | b.pieces(Piece::Queen);
