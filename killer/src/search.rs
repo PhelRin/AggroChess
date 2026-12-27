@@ -49,11 +49,11 @@ pub const DEFAULTS: [i32; KN] = [
     12,
     // 44 evaluation scale in percent, 45 history in futility
     100, 397,
-    // sacrifices: 46 what one may cost in a level game, 47 share of the time to look for one
-    // (percent), 48 not when worse than this, 49 won, 50 depth it may be short of,
-    // 51 what a won game must still be worth after it
-    // 52 bonus in the evaluation while one is wanted; 53 time per move in percent
-    50, 35, 40, 350, 2, 200, 0, 100,
+    // sacrifices: 46 what one may cost (expected score, in 1/1000), 47 share of the time to look
+    // for one (percent), 48 not when worse than this, 50 depth it may be short of, 51 spare,
+    // 52 bonus in the evaluation while one is wanted, 49 more of it when well ahead,
+    // 53 time per move in percent
+    80, 30, 40, 150, 2, 0, 110, 100,
 ];
 pub struct Shared {
     pub tt: Table,
@@ -243,11 +243,13 @@ impl Searcher {
         l.time = lim.time.map(|(aim, max)| (part(aim, first), if aim > max { part(max, first) } else { max }));
         l.nodes = lim.nodes.map(|n| n * first as u64 / 100);
         let f = self.go(b, game, l, taste, say);
-        let (win, s) = (self.k[49], f.score);
+        let s = f.score;
         if s < -self.k[48] || s.abs() > WON || self.stopped() && lim.time.is_none() && lim.nodes.is_none() {
             return f;
         }
-        let floor = if s >= win { self.k[51] + (s - win) / 16 } else { (s - (s / 4).max(self.k[46])).min(self.k[51]) };
+        // the price is counted in expected score: little in a close game, a lot in a won one
+        let hope = 1.0 / (1.0 + (-s as f64 / 400.0).exp()) - self.k[46] as f64 / 1000.0;
+        let floor = if hope > 0.001 { (400.0 * (hope / (1.0 - hope)).ln()) as i32 } else { return f };
         let offers = offers(b);
         if offers.is_empty() || offers.contains(&f.mv) {
             return f;
@@ -260,6 +262,7 @@ impl Searcher {
         }
         self.sh.stop.store(false, Relaxed);
         self.lim = Limits { time: end.map(|e| (e, e)), nodes: lim.nodes.map(|n| n.max(self.nodes + 1)), ..Default::default() };
+        let all = offers.len();
         self.root_only = offers;
         let mut found = None;
         let mut d = (f.depth - 6).max(1);
@@ -295,10 +298,11 @@ impl Searcher {
             }
             d += 1;
         }
+        let (left, cut) = (self.root_only.len(), self.stopped());
         self.root_only.clear();
         self.flush();
         if say && std::env::var("KILLER_DEV").is_ok() {
-            println!("info string look {s} floor {floor} main {} at {d} of {} left {} {}", show(b, unpack(f.mv), false), f.depth, self.root_only.len(), match &found {
+            println!("info string look {s} floor {floor} main {} at {d} of {} offers {all} left {left} cut {cut} {}", show(b, unpack(f.mv), false), f.depth, match &found {
                 Some(x) => format!("{} {}", show(b, unpack(x.mv), false), x.score),
                 None => "none".into(),
             });

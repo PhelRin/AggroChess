@@ -7,6 +7,7 @@
 //!
 //! train <out.nnue> <epochs> <lr> <wdl> <file>...
 //! STATE=<file> SECS=<n>: stop after n seconds and carry on from there next time. THREADS=<n>.
+//! INIT=<state file>: a new run that starts from the weights of an earlier one.
 
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -278,6 +279,14 @@ fn main() {
             f.read_exact(floats_mut(x)).unwrap();
         }
         eprintln!("carrying on at step {step} of {total}");
+        if step >= total {
+            return;
+        }
+    } else if let Ok(f) = std::env::var("INIT") {
+        let mut f = std::fs::File::open(f).unwrap();
+        f.read_exact(&mut [0u8; 16]).unwrap();
+        f.read_exact(floats_mut(&mut p)).unwrap();
+        eprintln!("starting from an earlier network");
     }
     let save = |p: &[f32], m: &[f32], v: &[f32], step: usize, loss: f64| {
         let tmp = format!("{state}.tmp");

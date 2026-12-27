@@ -76,7 +76,9 @@ impl Engine {
             Some((k, false)) => (false, k), // made, not yet proven: keep liking it
             Some((_, true)) => return Taste::default(),
         };
-        let bonus = if base(at) >= -1 { self.k[52] } else { 0 };
+        // a little in a level game, more the better things stand
+        let last = self.said.iter().rev().take(3).find_map(|x| *x).unwrap_or(0).clamp(0, 600);
+        let bonus = if base(at) >= -1 { self.k[52] + self.k[49] * last / 600 } else { 0 };
         Taste { hungry: hungry && self.k[47] > 0, black, base: base(at), bonus }
     }
 
