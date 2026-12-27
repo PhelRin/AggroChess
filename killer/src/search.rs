@@ -50,10 +50,11 @@ pub const DEFAULTS: [i32; KN] = [
     // 44 evaluation scale in percent, 45 history in futility
     100, 397,
     // sacrifices: 46 what one may cost (expected score, in 1/1000), 47 share of the time to look
-    // for one (percent), 48 not when worse than this, 50 depth it may be short of, 51 spare,
+    // for one (percent), 48 not when worse than this, 50 depth it may be short of,
+    // 51 share of the time kept back for it,
     // 52 bonus in the evaluation while one is wanted, 49 more of it when well ahead,
     // 53 time per move in percent
-    80, 30, 40, 150, 2, 0, 110, 100,
+    80, 30, 40, 150, 2, 8, 110, 100,
 ];
 pub struct Shared {
     pub tt: Table,
@@ -144,6 +145,9 @@ pub struct Searcher {
     seldepth: usize,
     root_nodes: Vec<(u16, u64)>,
     root_only: Vec<u16>,
+    /// during the look for a sacrifice the move statistics are read but not written: what refutes
+    /// a pointless sacrifice says nothing about normal play
+    frozen: bool,
     nmp_until: usize,
     lmr: Vec<[[i32; 64]; 2]>,
     lmr_key: [i32; 4],
@@ -175,6 +179,14 @@ pub struct Found {
 struct Cand {
     mv: Move,
     score: i32,
+    hist: i32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    All,
+    Noisy,
+    Quiet,
 }
 
 struct Lists {
@@ -203,6 +215,7 @@ impl Searcher {
             seldepth: 0,
             root_nodes: Vec::new(),
             root_only: Vec::new(),
+            frozen: false,
             nmp_until: 0,
             lmr: vec![[[0; 64]; 2]; 64],
             lmr_key: [0; 4],
@@ -238,7 +251,7 @@ impl Searcher {
             return self.go(b, game, lim, taste, say);
         }
         let part = |d: Duration, p: i32| d * p.max(1) as u32 / 100;
-        let first = 100 - self.k[47];
+        let first = 100 - self.k[51];
         let mut l = lim.clone();
         l.time = lim.time.map(|(aim, max)| (part(aim, first), if aim > max { part(max, first) } else { max }));
         l.nodes = lim.nodes.map(|n| n * first as u64 / 100);
@@ -261,9 +274,10 @@ impl Searcher {
             return f;
         }
         self.sh.stop.store(false, Relaxed);
-        self.lim = Limits { time: end.map(|e| (e, e)), nodes: lim.nodes.map(|n| n.max(self.nodes + 1)), ..Default::default() };
+        self.lim = Limits { time: end.map(|e| (e, e)), nodes: lim.nodes.map(|n| self.nodes + n * self.k[47] as u64 / 100), ..Default::default() };
         let all = offers.len();
         self.root_only = offers;
+        self.frozen = true;
         let mut found = None;
         let mut d = (f.depth - 6).max(1);
         while !self.root_only.is_empty() {
@@ -274,8 +288,8 @@ impl Searcher {
                 break;
             }
             if s < floor || self.pv[0].is_empty() {
-                // nothing now; a deeper look may see why one works, but only one step deeper
-                if d + 1 >= f.depth || found.is_some() {
+                // nothing now; a deeper look may see why one works, unless it is far off
+                if d + 1 >= f.depth || found.is_some() || s + 30 + 20 * (f.depth - d) < floor {
                     found = None;
                     break;
                 }
@@ -300,6 +314,7 @@ impl Searcher {
         }
         let (left, cut) = (self.root_only.len(), self.stopped());
         self.root_only.clear();
+        self.frozen = false;
         self.flush();
         if say && std::env::var("KILLER_DEV").is_ok() {
             println!("info string look {s} floor {floor} main {} at {d} of {} offers {all} left {left} cut {cut} {}", show(b, unpack(f.mv), false), f.depth, match &found {
@@ -530,6 +545,9 @@ impl Searcher {
     }
 
     fn correct(&mut self, b: &Board, ply: usize, err: i32, depth: i32) {
+        if self.frozen {
+            return;
+        }
         let key = self.keys[ply];
         let s = b.side_to_move() as usize;
         let ix = |x: u64| x as usize & (CORR - 1);
@@ -661,7 +679,7 @@ impl Searcher {
         // the last quiet move turned out better or worse than the table thought: say so
         if !checked && !root && skip == 0 {
             let p = self.ss[ply + O - 1];
-            if p.mv != 0 && !p.noisy && p.eval != NOEVAL {
+            if p.mv != 0 && !p.noisy && p.eval != NOEVAL && !self.frozen {
                 let by = (-(p.eval + stat) * 6).clamp(-900, 700);
                 let m = unpack(p.mv);
                 let at = p.thr.has(m.from) as usize * 2 + p.thr.has(m.to) as usize;
@@ -727,9 +745,10 @@ impl Searcher {
         // ---- a capture that beats beta by a margin in a shallow search ----
         let pb = beta + self.k[10] - self.k[11] * improving as i32;
         if !PV && !checked && skip == 0 && depth >= 5 && beta.abs() < WON && !hit.is_some_and(|h| h.depth >= depth - 3 && h.score < pb && h.bound != NONE) {
-            let mut l = self.gen(b, ply, &[BitBoard::EMPTY; 4], true);
+            let mut l = Lists::new();
+            self.gen(b, ply, &[BitBoard::EMPTY; 4], Kind::Noisy, &mut l);
             let mut i = 0;
-            while let Some(m) = l.pick(&mut i) {
+            while let Some(Cand { mv: m, .. }) = l.pick(&mut i) {
                 if !see(b, m, pb - stat) {
                     continue;
                 }
@@ -763,26 +782,66 @@ impl Searcher {
         let mut nq = 0;
         let mut noisies: [Move; 32] = [NOMOVE; 32];
         let mut nn = 0;
-        let mut l = None;
-        let mut stage = 0;
-        let mut i = 0;
+        // the table's move, captures that do not lose material, quiet moves, the other captures;
+        // each group is only made when it is reached
+        let mut l = Lists::new();
+        let mut bad: [Move; 32] = [NOMOVE; 32];
+        let (mut nb, mut stage, mut i) = (0, 0, 0);
         let mut no_quiets = false;
         loop {
-            let m = if stage == 0 {
-                stage = 1;
-                match tt {
-                    Some(m) => m,
-                    None => continue,
+            let (m, mut hist) = match stage {
+                0 => {
+                    stage = 1;
+                    match tt {
+                        Some(m) => (m, i32::MIN),
+                        None => continue,
+                    }
                 }
-            } else {
-                if stage == 1 {
+                1 => {
+                    self.gen(b, ply, &lesser, Kind::Noisy, &mut l);
                     stage = 2;
-                    l = Some(self.gen(b, ply, &lesser, false));
+                    continue;
                 }
-                match l.as_mut().unwrap().pick(&mut i) {
-                    None => break,
-                    Some(m) if pack(m) == ttmv => continue,
-                    Some(m) => m,
+                2 => match l.pick(&mut i) {
+                    None => {
+                        stage = 3;
+                        continue;
+                    }
+                    Some(c) if pack(c.mv) == ttmv => continue,
+                    Some(c) => {
+                        if nb < 32 && !see(b, c.mv, -self.noisy_hist(b, c.mv, self.pt(b, c.mv)) / 60 - 20) {
+                            bad[nb] = c.mv;
+                            nb += 1;
+                            continue;
+                        }
+                        (c.mv, i32::MIN)
+                    }
+                },
+                3 => {
+                    if no_quiets {
+                        l.n = 0;
+                    } else {
+                        self.gen(b, ply, &lesser, Kind::Quiet, &mut l);
+                    }
+                    i = 0;
+                    stage = 4;
+                    continue;
+                }
+                4 => match if no_quiets { None } else { l.pick(&mut i) } {
+                    None => {
+                        i = 0;
+                        stage = 5;
+                        continue;
+                    }
+                    Some(c) if pack(c.mv) == ttmv => continue,
+                    Some(c) => (c.mv, c.hist),
+                },
+                _ => {
+                    if i >= nb {
+                        break;
+                    }
+                    i += 1;
+                    (bad[i - 1], i32::MIN)
                 }
             };
             let pm = pack(m);
@@ -790,12 +849,11 @@ impl Searcher {
                 continue;
             }
             let noisy = is_noisy(b, m);
-            if no_quiets && !noisy {
-                continue;
-            }
             count += 1;
             let pt = self.pt(b, m);
-            let hist = if noisy { self.noisy_hist(b, m, pt) } else { self.quiet_score(b, ply, m, pt, thr) };
+            if hist == i32::MIN {
+                hist = if noisy { self.noisy_hist(b, m, pt) } else { self.quiet_score(b, ply, m, pt, thr) };
+            }
             let mut r = self.lmr[depth.min(63) as usize][noisy as usize][count.min(63) as usize];
 
             // ---- moves not worth a look ----
@@ -955,7 +1013,7 @@ impl Searcher {
         } else if best <= alpha0 && !root {
             // everything failed: the move that led here deserves the credit
             let p = self.ss[ply + O - 1];
-            if p.mv != 0 && !p.noisy {
+            if p.mv != 0 && !p.noisy && !self.frozen {
                 let c = self.ss[ply + O - 2].cont;
                 let by = self.bonus(32, depth);
                 bump(&mut self.h.cont[c][p.cont], by);
@@ -1023,7 +1081,8 @@ impl Searcher {
             self.ss[ply + O].eval = NOEVAL;
         }
         let ttmv = hit.map_or(0, |h| h.mv);
-        let mut l = self.gen(b, ply, &[BitBoard::EMPTY; 4], !checked);
+        let mut l = Lists::new();
+        self.gen(b, ply, &[BitBoard::EMPTY; 4], if checked { Kind::All } else { Kind::Noisy }, &mut l);
         if ttmv != 0 {
             if let Some(c) = l.all().iter_mut().find(|c| pack(c.mv) == ttmv) {
                 c.score = i32::MAX;
@@ -1034,7 +1093,7 @@ impl Searcher {
         }
         let (mut i, mut count, mut bmv) = (0, 0, 0);
         let last = self.ss[ply + O - 1].mv;
-        while let Some(m) = l.pick(&mut i) {
+        while let Some(Cand { mv: m, .. }) = l.pick(&mut i) {
             count += 1;
             let noisy = is_noisy(b, m);
             if best > -WON {
@@ -1114,11 +1173,17 @@ impl Searcher {
     }
 
     fn reward_noisy(&mut self, b: &Board, m: Move, by: i32) {
+        if self.frozen {
+            return;
+        }
         let pt = self.pt(b, m);
         bump(&mut self.h.noisy[pt >> 6][pt & 63][victim(b, m).map_or(6, |v| v as usize)], by);
     }
 
     fn reward_cont(&mut self, ply: usize, pt: usize, by: i32) {
+        if self.frozen {
+            return;
+        }
         for (back, part) in [(1, 1), (2, 1), (4, 2), (6, 2)] {
             if ply + O >= back {
                 let c = self.ss[ply + O - back].cont;
@@ -1131,6 +1196,9 @@ impl Searcher {
 
     #[allow(clippy::too_many_arguments)]
     fn reward_quiet(&mut self, b: &Board, ply: usize, m: Move, pt: usize, thr: BitBoard, by: i32, all: bool) {
+        if self.frozen {
+            return;
+        }
         let at = (thr.has(m.from) as usize) * 2 + thr.has(m.to) as usize;
         bump(&mut self.h.quiet[b.side_to_move() as usize][m.from as usize * 64 + m.to as usize][at], by);
         self.reward_cont(ply, pt, by);
@@ -1140,67 +1208,82 @@ impl Searcher {
         }
     }
 
-    fn gen(&self, b: &Board, ply: usize, lesser: &[BitBoard; 4], noisy_only: bool) -> Lists {
-        let mut l = Lists { n: 0, m: [const { std::mem::MaybeUninit::uninit() }; 256] };
+    fn gen(&self, b: &Board, ply: usize, lesser: &[BitBoard; 4], kind: Kind, l: &mut Lists) {
+        l.n = 0;
         let us = b.side_to_move();
         let them = b.colors(!us);
-        let ep = b.en_passant().map(|f| Square::new(f, Rank::Sixth.relative_to(us)).bitboard()).unwrap_or(BitBoard::EMPTY);
         let last = Rank::Eighth.relative_to(us).bitboard();
+        // where a move is a capture (or a pawn reaches the last rank)
+        let ep = b.en_passant().map_or(BitBoard::EMPTY, |f| Square::new(f, Rank::Sixth.relative_to(us)).bitboard());
+        let loud = [them | last | ep, them];
         let thr = lesser[3];
         // squares where the queen, rook or a minor piece gives check
         let ek = b.king(!us);
         let occ = b.occupied();
-        let (bc, rc, nc) = if noisy_only { Default::default() } else { (get_bishop_moves(ek, occ), get_rook_moves(ek, occ), get_knight_moves(ek)) };
+        let (bc, rc, nc) = if kind != Kind::Quiet { Default::default() } else { (get_bishop_moves(ek, occ), get_rook_moves(ek, occ), get_knight_moves(ek)) };
+        // the statistics' rows for this position
+        let hq = &self.h.quiet[us as usize];
+        let hp = &self.h.pawn[self.keys[ply].pawn as usize & (PHIST - 1)];
+        let hc = |back: usize| &self.h.cont[self.ss[ply + O - back].cont];
+        let (h1, h2, h4) = (hc(1), hc(2), hc(4));
         b.generate_moves(|mut ms| {
-            if noisy_only {
-                ms.to &= if ms.piece == Piece::Pawn { them | ep | last } else { them };
+            let loud = loud[(ms.piece != Piece::Pawn) as usize];
+            match kind {
+                Kind::All => {}
+                Kind::Noisy => ms.to &= loud,
+                // (a king "taking" its own rook is castling; last-rank pawn moves bring underpromotions)
+                Kind::Quiet => ms.to &= if ms.piece == Piece::Pawn { !(loud & !last) } else { !loud },
             }
+            let from = ms.from;
+            let row = (us as usize * 6 + ms.piece as usize) * 64;
+            let (danger, chk) = match ms.piece {
+                Piece::Queen => (lesser[2], bc | rc),
+                Piece::Rook => (lesser[1], rc),
+                Piece::Bishop => (lesser[0], bc),
+                Piece::Knight => (lesser[0], nc),
+                _ => (BitBoard::EMPTY, BitBoard::EMPTY),
+            };
+            let v = VAL[ms.piece as usize] * 20;
+            let left = v * danger.has(from) as i32;
+            let at = thr.has(from) as usize * 2;
             for m in ms {
-                if noisy_only && m.promotion.is_some_and(|p| p != Piece::Queen) {
-                    continue;
-                }
-                let noisy = is_noisy(b, m);
-                let pt = (us as usize * 6 + ms.piece as usize) * 64 + m.to as usize;
-                let score = if noisy {
-                    let v = victim(b, m).map_or(0, |v| VAL[v as usize]) + if m.promotion.is_some() { 800 } else { 0 };
-                    let h = self.noisy_hist(b, m, pt);
-                    let s = v * 16 + h / 2;
-                    s + if noisy_only || see(b, m, -h / 60 - 20) { 1 << 24 } else { -(1 << 24) }
-                } else if m.promotion.is_some() {
-                    -(1 << 25)
-                } else {
-                    let mut s = self.quiet_score(b, ply, m, pt, thr);
-                    // out of danger, into danger, a safe check
-                    let danger = match ms.piece {
-                        Piece::Queen => lesser[2],
-                        Piece::Rook => lesser[1],
-                        Piece::Knight | Piece::Bishop => lesser[0],
-                        _ => BitBoard::EMPTY,
-                    };
-                    let v = VAL[ms.piece as usize] * 20;
-                    s += v * (danger.has(m.from) as i32 - danger.has(m.to) as i32);
-                    let chk = match ms.piece {
-                        Piece::Knight => nc,
-                        Piece::Bishop => bc,
-                        Piece::Rook => rc,
-                        Piece::Queen => bc | rc,
-                        _ => BitBoard::EMPTY,
-                    };
-                    if chk.has(m.to) && see(b, m, -60) {
-                        s += 12000;
+                let pt = row + m.to as usize;
+                let minor = m.promotion.is_some_and(|p| p != Piece::Queen);
+                let (mut score, mut hist) = (0, 0);
+                if m.promotion.is_some() || loud.has(m.to) {
+                    if minor {
+                        if kind == Kind::Noisy {
+                            continue;
+                        }
+                        score = -(1 << 25);
+                    } else {
+                        if kind == Kind::Quiet {
+                            continue;
+                        }
+                        let v = victim(b, m).map_or(0, |v| VAL[v as usize]) + if m.promotion.is_some() { 800 } else { 0 };
+                        score = v * 16 + self.noisy_hist(b, m, pt) / 2 + (1 << 24);
                     }
-                    s
-                };
-                l.m[l.n].write(Cand { mv: m, score });
+                } else {
+                    hist = hq[from as usize * 64 + m.to as usize][at + thr.has(m.to) as usize] as i32 + hp[pt] as i32 + h1[pt] as i32 + h2[pt] as i32 + h4[pt] as i32 / 2;
+                    score += hist + left - v * danger.has(m.to) as i32;
+                    if chk.has(m.to) && see(b, m, -60) {
+                        score += 12000;
+                    }
+                }
+                l.m[l.n].write(Cand { mv: m, score, hist });
                 l.n += 1;
             }
             false
         });
-        l
     }
 }
 
 impl Lists {
+    #[inline(always)]
+    fn new() -> Lists {
+        Lists { n: 0, m: [const { std::mem::MaybeUninit::uninit() }; 256] }
+    }
+
     #[inline]
     fn all(&mut self) -> &mut [Cand] {
         // the first n were written by `gen`
@@ -1208,7 +1291,7 @@ impl Lists {
     }
 
     #[inline]
-    fn pick(&mut self, i: &mut usize) -> Option<Move> {
+    fn pick(&mut self, i: &mut usize) -> Option<Cand> {
         let at = *i;
         let m = &mut self.all()[at..];
         let mut b = 0;
@@ -1222,7 +1305,7 @@ impl Lists {
         }
         m.swap(0, b);
         *i += 1;
-        Some(m[0].mv)
+        Some(m[0])
     }
 }
 
@@ -1295,4 +1378,47 @@ pub fn show(b: &Board, m: Move, chess960: bool) -> String {
         return format!("{}{}", m.from, Square::new(f, m.from.rank()));
     }
     m.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_move_is_made_once() {
+        let mut e = Box::new(Searcher::new(Arc::new(crate::shared(1)), true));
+        let mut x = 0x2545F4914F6CDD1Du64;
+        for g in 0..400 {
+            let mut b = if g % 2 == 0 { Board::default() } else { Board::from_fen("n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1", false).unwrap() };
+            for _ in 0..80 {
+                let mut want = vec![];
+                b.generate_moves(|m| {
+                    want.extend(m.into_iter().map(pack));
+                    false
+                });
+                if want.is_empty() {
+                    break;
+                }
+                let mut l = Lists::new();
+                let mut got = vec![];
+                for k in [Kind::Noisy, Kind::Quiet] {
+                    e.gen(&b, 0, &attacks(&b, !b.side_to_move()), k, &mut l);
+                    for c in l.all().iter() {
+                        assert!(is_noisy(&b, c.mv) == (k == Kind::Noisy) || c.mv.promotion.is_some(), "{b} {}", c.mv);
+                        got.push(pack(c.mv));
+                    }
+                }
+                e.gen(&b, 0, &[BitBoard::EMPTY; 4], Kind::All, &mut l);
+                assert_eq!(l.n, want.len());
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let m = unpack(want[x as usize % want.len()]);
+                want.sort();
+                got.sort();
+                assert_eq!(got, want, "{b}");
+                b.play_unchecked(m);
+            }
+        }
+    }
 }
