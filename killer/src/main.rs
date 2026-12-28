@@ -78,8 +78,13 @@ impl Engine {
         };
         // a little in a level game, more the better things stand
         let last = self.said.iter().rev().take(3).find_map(|x| *x).unwrap_or(0).clamp(0, 600);
-        let bonus = if base(at) >= -1 { self.k[52] + self.k[49] * last / 600 } else { 0 };
-        Taste { hungry: hungry && self.k[47] > 0, black, base: base(at), bonus }
+        // early sacrifices turned out to be dear, late ones nearly free: the appetite comes with
+        // the moves
+        let late = (self.board.fullmove_number() as i32 - 12).clamp(0, 20);
+        let share = self.k[54] + (self.k[55] - self.k[54]) * late / 20;
+        let price = self.k[56] + (100 - self.k[56]) * late / 20;
+        let bonus = if base(at) >= -1 { self.k[52] * share / 100 + self.k[49] * last / 600 } else { 0 };
+        Taste { hungry: hungry && self.k[47] > 0, black, base: base(at), bonus, price }
     }
 
     fn limits(&self, w: &[&str]) -> Limits {

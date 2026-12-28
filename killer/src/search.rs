@@ -14,7 +14,7 @@ const NOEVAL: i32 = 32002;
 pub const MAXPLY: usize = 246;
 
 /// Numbers under development, settable as UCI options x0, x1, ... when KILLER_DEV is set.
-pub const KN: usize = 54;
+pub const KN: usize = 62;
 #[rustfmt::skip]
 pub const DEFAULTS: [i32; KN] = [
     // 0 reverse futility: per depth, off when improving, max depth
@@ -26,7 +26,7 @@ pub const DEFAULTS: [i32; KN] = [
     // 10 probcut: margin, off when improving
     203, 62,
     // 12 futility: base, per depth, max depth
-    115, 110, 9,
+    70, 85, 9,
     // 15 history pruning: per depth
     4196,
     // 16 exchanges: quiet per depth^2, captures per depth
@@ -55,6 +55,11 @@ pub const DEFAULTS: [i32; KN] = [
     // 52 bonus in the evaluation while one is wanted, 49 more of it when well ahead,
     // 53 time per move in percent
     80, 30, 40, 150, 2, 8, 110, 100,
+    // 54 how much of the liking there is early on and 55 how much from move 32 (percent),
+    // 56 the same for the price early on
+    30, 200, 50,
+    // 57.. ideas under test
+    0, 0, 0, 0, 40,
 ];
 pub struct Shared {
     pub tt: Table,
@@ -166,6 +171,8 @@ pub struct Taste {
     pub black: bool,
     pub base: i32,
     pub bonus: i32,
+    /// how much of the full price a sacrifice may cost now, in percent
+    pub price: i32,
 }
 
 pub struct Found {
@@ -261,7 +268,7 @@ impl Searcher {
             return f;
         }
         // the price is counted in expected score: little in a close game, a lot in a won one
-        let hope = 1.0 / (1.0 + (-s as f64 / 400.0).exp()) - self.k[46] as f64 / 1000.0;
+        let hope = 1.0 / (1.0 + (-s as f64 / 400.0).exp()) - self.k[46] as f64 * taste.price as f64 / 100_000.0;
         let floor = if hope > 0.001 { (400.0 * (hope / (1.0 - hope)).ln()) as i32 } else { return f };
         let offers = offers(b);
         if offers.is_empty() || offers.contains(&f.mv) {
@@ -694,7 +701,7 @@ impl Searcher {
 
         if !PV && !checked && skip == 0 {
             // ---- far enough above: done ----
-            if depth <= self.k[2] && eval - (self.k[0] * depth - self.k[1] * improving as i32).max(10) >= beta && eval < WON && beta > -WON && (ttmv == 0 || is_noisy_u(b, ttmv)) {
+            if depth <= self.k[2] && eval - (self.k[0] * depth - self.k[1] * improving as i32 - self.k[57] * (self.ss[ply + O - 1].eval != NOEVAL && stat + self.ss[ply + O - 1].eval > 2) as i32).max(10) >= beta && eval < WON && beta > -WON && (ttmv == 0 || is_noisy_u(b, ttmv)) {
                 return (eval + 2 * beta) / 3;
             }
             // ---- hopelessly below: only captures could help ----
@@ -923,7 +930,8 @@ impl Searcher {
             if depth >= 2 && count > 1 + root as i32 {
                 r += self.k[25] * cut as i32 + self.k[26] * (ttmv == 0 && cut) as i32 - self.k[27] * ttpv as i32 - self.k[28] * (improving && !checked) as i32 + self.k[29] * (tt_noisy && !noisy) as i32
                     - self.k[30] * check as i32
-                    - hist * 1024 / self.k[31]
+                    - (hist + self.k[60]) * 1024 / self.k[31]
+                    - if checked { 0 } else { (stat - raw).abs().min(200) * self.k[58] }
                     + 900 * (self.ss[ply + O + 1].cutoffs > 3) as i32
                     - 1024 * (PV) as i32;
                 if noisy {
@@ -991,7 +999,8 @@ impl Searcher {
         // ---- learn from it ----
         if best >= beta && bmv != 0 {
             let m = unpack(bmv);
-            let (up, down) = (self.bonus(32, depth), self.bonus(35, depth));
+            let deep = depth + (stat <= alpha0 && !checked) as i32 * self.k[59];
+            let (up, down) = (self.bonus(32, deep), self.bonus(35, deep));
             if !is_noisy(b, m) {
                 let pt = self.pt(b, m);
                 if depth > 2 || nq > 1 {
@@ -1116,7 +1125,7 @@ impl Searcher {
                             continue;
                         }
                     }
-                    if !see(b, m, -40) {
+                    if !see(b, m, -self.k[61]) {
                         continue;
                     }
                 }
