@@ -157,6 +157,16 @@ const fn rnd(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+static RND: [u64; 1024] = {
+    let mut t = [0; 1024];
+    let mut i = 0;
+    while i < 1024 {
+        t[i] = rnd(((i >> 9) as u64) << 16 | ((i >> 6 & 7) as u64) << 8 | (i & 63) as u64);
+        i += 1;
+    }
+    t
+};
+
 /// Keys of parts of the position, for the tables that learn how wrong the evaluation is.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Keys {
@@ -167,7 +177,7 @@ pub struct Keys {
 
 impl Keys {
     fn flip(&mut self, c: Change) {
-        let k = rnd((c.color as u64) << 16 | (c.piece as u64) << 8 | c.sq as u64);
+        let k = RND[(c.color as usize) << 9 | (c.piece as usize) << 6 | c.sq as usize];
         match c.piece {
             Piece::Pawn => self.pawn ^= k,
             p => {
@@ -189,6 +199,12 @@ impl Keys {
             }
         }
         k
+    }
+
+    /// Where the position lives in the transposition table.
+    #[inline]
+    pub fn place(&self, stm: Color) -> u64 {
+        self.pawn ^ self.side[0].rotate_left(1) ^ self.side[1].rotate_left(1) ^ if stm == Color::White { 0 } else { 0x9E3779B97F4A7C15 }
     }
 
     pub fn after(mut self, ch: &Changes) -> Keys {

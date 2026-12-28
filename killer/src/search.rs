@@ -120,6 +120,16 @@ impl Hist {
             c_cont: vec![[0; PT]; PT + 1],
         }
     }
+
+    #[inline]
+    fn prefetch(&self, k: &Keys, stm: Color) {
+        let s = stm as usize;
+        let ix = |x: u64| x as usize & (CORR - 1);
+        fetch(&self.c_pawn[ix(k.pawn)][s]);
+        fetch(&self.c_minor[ix(k.minor)][s]);
+        fetch(&self.c_side[0][ix(k.side[0])][s]);
+        fetch(&self.c_side[1][ix(k.side[1])][s]);
+    }
 }
 
 #[inline]
@@ -185,7 +195,6 @@ pub struct Found {
 #[derive(Clone, Copy)]
 struct Cand {
     mv: Move,
-    score: i32,
     hist: i32,
 }
 
@@ -199,6 +208,7 @@ enum Kind {
 struct Lists {
     n: usize,
     m: [std::mem::MaybeUninit<Cand>; 256],
+    s: [std::mem::MaybeUninit<i32>; 256], // what each is worth trying
 }
 
 const O: usize = 4; // stack frames before the root
@@ -584,11 +594,14 @@ impl Searcher {
 
     fn play(&mut self, b: &Board, m: Move, ply: usize, pt: usize, noisy: bool) -> Board {
         let ch = changes(b, m);
+        // memory is slow: ask for what the next node reads before doing anything else
+        let key = self.keys[ply].after(&ch);
+        self.sh.tt.prefetch(key.place(!b.side_to_move()));
+        self.h.prefetch(&key, !b.side_to_move());
+        self.keys[ply + 1] = key;
         let mut c = b.clone();
         c.play_unchecked(m);
-        self.sh.tt.prefetch(c.hash());
         self.acc.push(&c, ch);
-        self.keys[ply + 1] = self.keys[ply].after(&ch);
         self.hashes.push(c.hash());
         let s = &mut self.ss[ply + O];
         s.mv = pack(m);
@@ -631,8 +644,8 @@ impl Searcher {
             }
         }
         let skip = self.ss[ply + O].skip;
-        let hash = b.hash();
-        let hit = if skip == 0 { self.sh.tt.get(hash, ply as i32) } else { None };
+        let (place, hash) = (self.keys[ply].place(b.side_to_move()), b.hash());
+        let hit = if skip == 0 { self.sh.tt.get(place, hash, ply as i32) } else { None };
         let ttmv = hit.map_or(0, |h| h.mv);
         let ttpv = PV || hit.is_some_and(|h| h.pv);
         if let Some(h) = hit {
@@ -665,7 +678,7 @@ impl Searcher {
                 _ => {
                     let e = self.acc.evaluate(b).clamp(-WON + 500, WON - 500);
                     if hit.is_none() {
-                        self.sh.tt.put(hash, ply as i32, 0, 0, e, 0, NONE, ttpv);
+                        self.sh.tt.put(place, hash, ply as i32, 0, 0, e, 0, NONE, ttpv);
                     }
                     e
                 }
@@ -715,7 +728,7 @@ impl Searcher {
             if cut && eval >= beta && stat >= beta - self.k[6] * depth + self.k[5] && self.ss[ply + O - 1].mv != 0 && ply >= self.nmp_until && beta > -WON && pieces(b, us) {
                 if let Some(c) = b.null_move() {
                     let r = self.k[7] + depth / self.k[8] + ((eval - beta) / self.k[9]).min(3);
-                    self.sh.tt.prefetch(c.hash());
+                    self.sh.tt.prefetch(self.keys[ply].place(!us));
                     self.acc.push(&c, Changes::default());
                     self.keys[ply + 1] = self.keys[ply];
                     self.hashes.push(c.hash());
@@ -770,7 +783,7 @@ impl Searcher {
                     return 0;
                 }
                 if s >= pb {
-                    self.sh.tt.put(hash, ply as i32, pack(m), s, raw, depth - 3, LOWER, ttpv);
+                    self.sh.tt.put(place, hash, ply as i32, pack(m), s, raw, depth - 3, LOWER, ttpv);
                     return if s.abs() < WON { s - (pb - beta) } else { s };
                 }
             }
@@ -785,7 +798,7 @@ impl Searcher {
         let (mut best, mut bmv) = (-INF, 0u16);
         let alpha0 = alpha;
         let mut count = 0;
-        let mut quiets: [(Move, u16); 64] = [(NOMOVE, 0); 64];
+        let mut quiets = [const { std::mem::MaybeUninit::<(Move, u16)>::uninit() }; 64];
         let mut nq = 0;
         let mut noisies: [Move; 32] = [NOMOVE; 32];
         let mut nn = 0;
@@ -918,7 +931,7 @@ impl Searcher {
                     nn += 1;
                 }
             } else if nq < 64 {
-                quiets[nq] = (m, pt as u16);
+                quiets[nq].write((m, pt as u16));
                 nq += 1;
             }
             let before = self.nodes;
@@ -1006,7 +1019,8 @@ impl Searcher {
                 if depth > 2 || nq > 1 {
                     self.reward_quiet(b, ply, m, pt, thr, up, true);
                 }
-                for &(q, pt) in &quiets[..nq] {
+                for x in &quiets[..nq] {
+                    let (q, pt) = unsafe { x.assume_init() }; // the first nq were written above
                     if q != m {
                         self.reward_quiet(b, ply, q, pt as usize, thr, -down, true);
                     }
@@ -1033,7 +1047,7 @@ impl Searcher {
             if !checked && (bmv == 0 || !is_noisy_u(b, bmv)) && best.abs() < WON && !(bound == LOWER && best <= stat) && !(bound == UPPER && best >= stat) {
                 self.correct(b, ply, best - stat, depth);
             }
-            self.sh.tt.put(hash, ply as i32, bmv, best, raw.min(32767), depth, bound, ttpv);
+            self.sh.tt.put(place, hash, ply as i32, bmv, best, raw.min(32767), depth, bound, ttpv);
         }
         best
     }
@@ -1054,8 +1068,8 @@ impl Searcher {
         if ply >= MAXPLY {
             return if checked { 0 } else { let r = self.acc.evaluate(b); self.corrected(b, r, ply) };
         }
-        let hash = b.hash();
-        let hit = self.sh.tt.get(hash, ply as i32);
+        let (place, hash) = (self.keys[ply].place(b.side_to_move()), b.hash());
+        let hit = self.sh.tt.get(place, hash, ply as i32);
         if let Some(h) = hit {
             if !PV && (h.bound == EXACT || h.bound == LOWER && h.score >= beta || h.bound == UPPER && h.score <= alpha) && h.bound != NONE {
                 return h.score;
@@ -1080,7 +1094,7 @@ impl Searcher {
                     best = (best + beta) / 2;
                 }
                 if hit.is_none() {
-                    self.sh.tt.put(hash, ply as i32, 0, best, raw, 0, LOWER, false);
+                    self.sh.tt.put(place, hash, ply as i32, 0, best, raw, 0, LOWER, false);
                 }
                 return best;
             }
@@ -1093,8 +1107,8 @@ impl Searcher {
         let mut l = Lists::new();
         self.gen(b, ply, &[BitBoard::EMPTY; 4], if checked { Kind::All } else { Kind::Noisy }, &mut l);
         if ttmv != 0 {
-            if let Some(c) = l.all().iter_mut().find(|c| pack(c.mv) == ttmv) {
-                c.score = i32::MAX;
+            if let Some(at) = l.all().iter().position(|c| pack(c.mv) == ttmv) {
+                l.s[at].write(i32::MAX);
             }
         }
         if checked && l.n == 0 {
@@ -1157,7 +1171,7 @@ impl Searcher {
         if best >= beta && best.abs() < WON {
             best = (best + beta) / 2;
         }
-        self.sh.tt.put(hash, ply as i32, bmv, best, raw.min(32767), 0, if best >= beta { LOWER } else { UPPER }, ttpv);
+        self.sh.tt.put(place, hash, ply as i32, bmv, best, raw.min(32767), 0, if best >= beta { LOWER } else { UPPER }, ttpv);
         best
     }
 
@@ -1279,7 +1293,8 @@ impl Searcher {
                         score += 12000;
                     }
                 }
-                l.m[l.n].write(Cand { mv: m, score, hist });
+                l.m[l.n].write(Cand { mv: m, hist });
+                l.s[l.n].write(score);
                 l.n += 1;
             }
             false
@@ -1290,31 +1305,34 @@ impl Searcher {
 impl Lists {
     #[inline(always)]
     fn new() -> Lists {
-        Lists { n: 0, m: [const { std::mem::MaybeUninit::uninit() }; 256] }
+        Lists { n: 0, m: [const { std::mem::MaybeUninit::uninit() }; 256], s: [const { std::mem::MaybeUninit::uninit() }; 256] }
     }
 
     #[inline]
-    fn all(&mut self) -> &mut [Cand] {
+    fn all(&self) -> &[Cand] {
         // the first n were written by `gen`
-        unsafe { std::slice::from_raw_parts_mut(self.m.as_mut_ptr().cast(), self.n) }
+        unsafe { std::slice::from_raw_parts(self.m.as_ptr().cast(), self.n) }
     }
 
+    /// The best of those left, each once.
     #[inline]
     fn pick(&mut self, i: &mut usize) -> Option<Cand> {
         let at = *i;
-        let m = &mut self.all()[at..];
-        let mut b = 0;
-        for j in 1..m.len() {
-            if m[j].score > m[b].score {
-                b = j;
-            }
-        }
-        if m.is_empty() {
+        if at >= self.n {
             return None;
         }
-        m.swap(0, b);
+        // the first n scores were written by `gen`
+        let s = unsafe { std::slice::from_raw_parts(self.s.as_ptr().cast::<i32>(), self.n) };
+        // score and place in one number, so that the search for the largest has no branches
+        let mut top = i64::MIN;
+        for (j, &x) in s[at..].iter().enumerate() {
+            top = top.max((x as i64) << 8 | (255 - j as i64));
+        }
+        let b = at + 255 - (top & 255) as usize;
+        self.m.swap(at, b);
+        self.s.swap(at, b);
         *i += 1;
-        Some(m[0])
+        Some(self.all()[at])
     }
 }
 

@@ -30,6 +30,15 @@ pub struct Table {
 
 pub const WON: i32 = 30000;
 
+/// Start bringing `x` into the cache.
+#[inline(always)]
+pub fn fetch<T>(x: &T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch((x as *const T).cast(), std::arch::x86_64::_MM_HINT_T0);
+    }
+}
+
 impl Table {
     pub fn new(mb: usize) -> Table {
         let n = (mb.max(1) << 20) / 32;
@@ -57,16 +66,14 @@ impl Table {
     }
 
     #[inline]
-    pub fn prefetch(&self, h: u64) {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            std::arch::x86_64::_mm_prefetch((self.at(h) as *const Bucket).cast(), std::arch::x86_64::_MM_HINT_T0);
-        }
+    pub fn prefetch(&self, place: u64) {
+        fetch(self.at(place));
     }
 
     // mv 16 | score 16 | eval 16 | depth 8 | age 5, pv 1, bound 2
-    pub fn get(&self, h: u64, ply: i32) -> Option<Hit> {
-        let b = self.at(h);
+    /// `place` finds the bucket, `h` (which also knows castling and en passant) tells its entries apart.
+    pub fn get(&self, place: u64, h: u64, ply: i32) -> Option<Hit> {
+        let b = self.at(place);
         for i in 0..3 {
             if b.key[i].load(Relaxed) == h as u16 {
                 let d = b.data[i].load(Relaxed);
@@ -87,8 +94,8 @@ impl Table {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn put(&self, h: u64, ply: i32, mv: u16, score: i32, eval: i32, depth: i32, bound: u8, pv: bool) {
-        let (b, age) = (self.at(h), self.age.load(Relaxed));
+    pub fn put(&self, place: u64, h: u64, ply: i32, mv: u16, score: i32, eval: i32, depth: i32, bound: u8, pv: bool) {
+        let (b, age) = (self.at(place), self.age.load(Relaxed));
         let (mut at, mut worst) = (0, i32::MAX);
         let mut mv = mv;
         for i in 0..3 {
