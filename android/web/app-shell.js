@@ -11,7 +11,7 @@
     const LIVE_KEY = 'aggrochess.live.v1';
     const SET_KEY = 'aggrochess.app.v1';
     const DISCORD = 'https://discord.com/invite/uwrQMSsjRM';
-    const SUPPORT = 'https://streamelements.com/phelrin/tip';
+    const SUPPORT = 'https://www.paypal.com/ncp/payment/LR84DGFV9S8N6';
     const REPO = 'https://github.com/PhelRin/AggroChess';
 
     // ---- small helpers ----
