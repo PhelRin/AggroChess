@@ -36,4 +36,4 @@ How strong is it? I measured it against Patricia 5.1 at full strength, in very f
 | `AggroChess-5.2.1.apk` | The Android app |
 | `AggroChess-5.2.0-wasm.zip` | WebAssembly build of AggroChess 5.2 for web projects |
 
-All of them are standard UCI engines: add them to Coliseum or any other chess program. SHA-256 checksums are in `SHA256SUMS.txt`.
+The Windows and Linux files are standard UCI engines: add them to Coliseum or any other chess program. SHA-256 checksums are in `SHA256SUMS.txt`.
