@@ -1,6 +1,6 @@
 [package]
 name = "engine_killer"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "AggroChess Engine Killer: the strong, sacrificing sister of AggroChess"
 license = "GPL-3.0-or-later"
