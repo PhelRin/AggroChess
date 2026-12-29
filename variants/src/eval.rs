@@ -3,6 +3,7 @@
 //! another engine. A `Sink` receives the features, so the tuner sees exactly what the engine sees.
 
 use crate::bb::{self, Bits};
+use crate::net::{Brain, Memory};
 use crate::pos::{Variant::*, *};
 use std::sync::OnceLock;
 
@@ -31,16 +32,26 @@ pub const NW: usize = SET * 2;
 pub type Weights = Vec<[f32; 2]>;
 
 /// The engine's copy: rounded to whole centipawn fractions (1/16).
-pub struct Net(pub Box<[[i32; 2]]>);
+pub struct Net {
+    pub feats: Box<[[i32; 2]]>,
+    pub brain: Option<Brain>,
+}
 
 static NETS: [OnceLock<Net>; 7] = [const { OnceLock::new() }; 7];
 
 pub fn net(v: Variant) -> &'static Net {
-    NETS[v as usize].get_or_init(|| quantize(&load(v)))
-}
-
-pub fn quantize(w: &Weights) -> Net {
-    Net(w.iter().map(|x| [(x[0] * 16.0).round() as i32, (x[1] * 16.0).round() as i32]).collect())
+    NETS[v as usize].get_or_init(|| {
+        let (w, brain) = load(v);
+        let mut feats: Box<[[i32; 2]]> = w.iter().map(|x| [(x[0] * 16.0).round() as i32, (x[1] * 16.0).round() as i32]).collect();
+        // a piece's value is added to its squares here, once and for all
+        for i in 0..2 * 384 {
+            let (set, i) = (i / 384 * SET, i % 384);
+            for h in 0..2 {
+                feats[set + PST + i][h] += feats[set + MAT + i / 64][h];
+            }
+        }
+        Net { feats, brain }
+    })
 }
 
 /// Learned weights, two little-endian i16 (1/16 centipawn... stored as 1/4) per feature.
@@ -59,21 +70,22 @@ pub fn to_bytes(w: &Weights) -> Vec<u8> {
     w.iter().flat_map(|x| [q(x[0]), q(x[1])].concat()).collect()
 }
 
-fn from_bytes(b: &[u8]) -> Option<Weights> {
-    (b.len() == NW * 4).then(|| {
+/// The features' amounts, then (if there is one) the network.
+fn from_bytes(v: Variant, b: &[u8]) -> Option<(Weights, Option<Brain>)> {
+    (b.len() >= NW * 4).then(|| {
         let g = |c: &[u8]| i16::from_le_bytes([c[0], c[1]]) as f32 / 4.0;
-        b.chunks(4).map(|c| [g(c), g(&c[2..])]).collect()
+        (b[..NW * 4].chunks(4).map(|c| [g(c), g(&c[2..])]).collect(), Brain::from_bytes(v, &b[NW * 4..]))
     })
 }
 
-pub fn load(v: Variant) -> Weights {
+pub fn load(v: Variant) -> (Weights, Option<Brain>) {
     // a weights folder can be given for experiments
     if let Ok(dir) = std::env::var("AGGRO_WEIGHTS") {
-        if let Some(w) = std::fs::read(format!("{dir}/{}.bin", v.uci())).ok().and_then(|b| from_bytes(&b)) {
+        if let Some(w) = std::fs::read(format!("{dir}/{}.bin", v.uci())).ok().and_then(|b| from_bytes(v, &b)) {
             return w;
         }
     }
-    from_bytes(LEARNED[v as usize]).unwrap_or_else(|| first_guess(v))
+    from_bytes(v, LEARNED[v as usize]).unwrap_or_else(|| (first_guess(v), None))
 }
 
 /// Hand-written starting values, used only to play the very first training games.
@@ -170,6 +182,8 @@ pub fn first_guess(v: Variant) -> Weights {
 }
 
 pub trait Sink {
+    /// Wants piece values apart from the squares (the engine has them added up).
+    const APART: bool;
     /// Feature `i` counts `n` times for colour `c`.
     fn add(&mut self, c: usize, i: usize, n: i32);
 }
@@ -181,6 +195,7 @@ struct Sum<'a> {
     eg: i32,
 }
 impl Sink for Sum<'_> {
+    const APART: bool = false;
     #[inline(always)]
     fn add(&mut self, c: usize, i: usize, n: i32) {
         let i = if self.split && c == 1 { i + SET } else { i };
@@ -205,16 +220,14 @@ pub fn phase(p: &Pos) -> i32 {
 }
 
 /// From the side to move's view, in centipawns.
-pub fn evaluate(p: &Pos) -> i32 {
-    evaluate_with(p, net(p.v))
-}
-
-pub fn evaluate_with(p: &Pos, n: &Net) -> i32 {
-    let mut s = Sum { w: &n.0, split: p.v == Horde, mg: 0, eg: 0 };
+pub fn evaluate(p: &Pos, mem: &mut Memory) -> i32 {
+    let n = net(p.v);
+    let mut s = Sum { w: &n.feats, split: p.v == Horde, mg: 0, eg: 0 };
     features(p, &mut s);
     let ph = phase(p);
     let v = (s.mg * ph + s.eg * (24 - ph)) / (24 * 16);
     let v = if p.stm == 0 { v } else { -v };
+    let v = v + n.brain.as_ref().map_or(0, |b| mem.eval(p, b));
     // the fifty-move rule creeps up
     let v = if p.half > 20 { v * (120 - p.half as i32).max(10) / 100 } else { v };
     v.clamp(-9000, 9000)
@@ -255,7 +268,9 @@ pub fn features<S: Sink>(p: &Pos, out: &mut S) {
         let e = c ^ 1;
         for q in 0..6 {
             for s in Bits(p.by[c][q]) {
-                out.add(c, MAT + q, 1);
+                if S::APART {
+                    out.add(c, MAT + q, 1);
+                }
                 out.add(c, PST + q * 64 + rel(v, c, s), 1);
                 if q == P {
                     continue;
@@ -325,21 +340,32 @@ pub fn features<S: Sink>(p: &Pos, out: &mut S) {
         }
         // pawns
         let (mine, theirs) = (p.by[c][P], p.by[e][P]);
-        for s in Bits(mine) {
-            let f = s & 7;
-            let file = bb::FILE_A << f;
-            let near = file | if f > 0 { file >> 1 } else { 0 } | if f < 7 { file << 1 } else { 0 };
-            let r = s & 56;
-            let ahead = if c == 0 { if r == 56 { 0 } else { !0u64 << (r + 8) } } else { (1u64 << r) - 1 };
-            if near & ahead & theirs == 0 {
-                out.add(c, PASSED + (rel(v, c, s) >> 3), 1);
+        let beside = |x: u64| (x & !bb::FILE_A) >> 1 | (x & !bb::FILE_H) << 1;
+        // all squares behind a set, seen from side c
+        let behind = |x: u64| {
+            if c == 0 {
+                let x = x >> 8;
+                let x = x | x >> 8;
+                let x = x | x >> 16;
+                x | x >> 32
+            } else {
+                let x = x << 8;
+                let x = x | x << 8;
+                let x = x | x << 16;
+                x | x << 32
             }
-            if near & !file & mine == 0 {
-                out.add(c, PSTRUCT, 1);
-            }
-            if file & ahead & mine != 0 {
-                out.add(c, PSTRUCT + 1, 1);
-            }
+        };
+        for s in Bits(mine & !behind(theirs | beside(theirs))) {
+            out.add(c, PASSED + (rel(v, c, s) >> 3), 1);
+        }
+        let whole = (0..8).fold(0u64, |a, f| if mine & bb::FILE_A << f != 0 { a | bb::FILE_A << f } else { a });
+        let alone = (mine & !beside(whole)).count_ones() as i32;
+        if alone > 0 {
+            out.add(c, PSTRUCT, alone);
+        }
+        let double = (mine & behind(mine)).count_ones() as i32;
+        if double > 0 {
+            out.add(c, PSTRUCT + 1, double);
         }
         match v {
             ThreeCheck => out.add(c, CHECKS + (p.checks[c].min(2) as usize) * 8 + (danger[c] / 4).min(7), 1),

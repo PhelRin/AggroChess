@@ -16,7 +16,7 @@ For normal chess and Chess960, use AggroChess itself.
 
 ## Using it
 
-Download `aggro_variants.exe` (Windows) or `aggro_variants-linux-x86_64` (Linux) from the [latest release](https://github.com/PhelRin/AggroChess/releases/latest). It is a UCI engine: add it to Coliseum, or any other program that supports these variants, and pick the variant there.
+Download `aggro_variants.exe` (Windows) or `aggro_variants-linux-x86_64` (Linux) from the [AggroChess Variants 1.1 release](https://github.com/PhelRin/AggroChess/releases/tag/variants-v1.1.0). It is a UCI engine: add it to Coliseum, or any other program that supports these variants, and pick the variant there.
 
 | Option | Default | |
 |---|---|---|
@@ -29,8 +29,8 @@ The rules, move formats and start positions are the ones Lichess uses. Castling 
 
 ## How it plays
 
-- **A taste for sacrifices.** A sacrifice of about two pawns or more, aimed at the enemy king, is worth extra to the engine as long as the line behind it holds up. The appetite grows until it has made its first sacrifice of the game. Antichess is left out (there, giving everything away is the point), and crazyhouse gets a small dose, because almost every game there is a sacrificial attack anyway.
-- **Its own evaluation for each variant,** learned only from games the engine played against itself. No other engine's games, scores or code are used.
+- **It wants to sacrifice.** Until a game has had a real sacrifice (material given up on purpose, two pawns or more, that stays given up), the engine spends part of its time looking for one. It plays it when it is about as good as the best move, or when the game stays won anyway. After that it simply plays its best moves. Antichess is left out: there, giving everything away is the point.
+- **Its own evaluation for each variant:** hand-made features and a small neural network, trained together, only on games the engine played against itself. No other engine's games, scores or code are used.
 
 ## Building
 
@@ -42,8 +42,10 @@ There are no dependencies. To check the rules against python-chess, run `python3
 
 To teach it more:
 
-    aggro_variants datagen atomic 200000 2500 4 games.txt
+    aggro_variants datagen atomic 200000 400 4 games.txt
     aggro_variants tune atomic weights/atomic.bin games.txt
+
+The networks here were trained on 3 to 6 million positions per variant. `tools/referee` is a small match program for testing. It plays two UCI engines against each other and counts real sacrifices strictly (the rule is in `scan` in its source).
 
 ## Licence
 

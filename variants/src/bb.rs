@@ -66,22 +66,52 @@ static LINES: [[u64; 64]; 4] = {
     t
 };
 
-/// Sliding attacks along one line by subtraction: borrowing runs up to the first blocker, once
-/// on the board and once on its mirror image.
+/// What a line piece sees along file, diagonal or antidiagonal, up to and including the first
+/// blocker each way: the subtraction trick, once on the board and once on its upside-down image.
 #[inline(always)]
 fn line(d: usize, s: usize, occ: u64) -> u64 {
     let mask = LINES[d][s];
-    let bit = 1u64 << s;
     let up = occ & mask;
-    let down = up.reverse_bits();
-    let up = up.wrapping_sub(bit);
-    let down = down.wrapping_sub(bit.reverse_bits());
-    (up ^ down.reverse_bits()) & mask
+    let down = up.swap_bytes();
+    (up.wrapping_sub(1 << s) ^ down.wrapping_sub(1 << (s ^ 56)).swap_bytes()) & mask
 }
+
+/// The same along a rank, by the file and the six inner squares.
+static ALONG: [[u8; 64]; 8] = {
+    let mut t = [[0; 64]; 8];
+    let mut f = 0;
+    while f < 8 {
+        let mut o = 0;
+        while o < 64 {
+            let occ = o << 1;
+            let mut b = 0u32;
+            let mut x = f as i32 + 1;
+            while x < 8 {
+                b |= 1 << x;
+                if occ >> x & 1 != 0 {
+                    break;
+                }
+                x += 1;
+            }
+            x = f as i32 - 1;
+            while x >= 0 {
+                b |= 1 << x;
+                if occ >> x & 1 != 0 {
+                    break;
+                }
+                x -= 1;
+            }
+            t[f][o] = b as u8;
+            o += 1;
+        }
+        f += 1;
+    }
+    t
+};
 
 #[inline(always)]
 pub fn rook(s: usize, occ: u64) -> u64 {
-    line(0, s, occ) | line(1, s, occ)
+    line(0, s, occ) | (ALONG[s & 7][(occ >> ((s & 56) + 1) & 63) as usize] as u64) << (s & 56)
 }
 
 #[inline(always)]
@@ -93,7 +123,7 @@ pub fn bishop(s: usize, occ: u64) -> u64 {
 pub fn between(a: usize, b: usize) -> u64 {
     for d in 0..4 {
         if LINES[d][a] >> b & 1 != 0 {
-            return line(d, a, 1 << b) & line(d, b, 1 << a);
+            return if d == 1 { rook(a, 1 << b) & rook(b, 1 << a) & LINES[1][a] } else { line(d, a, 1 << b) & line(d, b, 1 << a) };
         }
     }
     0

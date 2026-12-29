@@ -1,6 +1,5 @@
 //! The UCI side: reads commands, keeps the game, runs searches on their own thread.
 
-use crate::eval::see;
 use crate::pos::{Variant::*, *};
 use crate::search::*;
 use std::io::BufRead;
@@ -9,25 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const NAME: &str = concat!("AggroChess Variants ", env!("CARGO_PKG_VERSION"));
-
-/// Appetite for the next sacrifice: grows until the first one of the game has been played, then
-/// a further one has to be nearly sound by itself.
-pub fn appetite(p: &Pos, moves: &[(Pos, Move)]) -> Taste {
-    if p.v == Antichess || knob(15) != 0 {
-        return Taste { bonus: 0, floor: 0 };
-    }
-    if p.v == Crazyhouse {
-        // nearly every crazyhouse game is a sacrificial attack already: a light touch is enough
-        return Taste { bonus: 30, floor: -100 };
-    }
-    let us = p.stm;
-    let given = moves.iter().filter(|(q, m)| q.stm == us && see(q, *m) <= -180).count();
-    if given > 0 {
-        return Taste { bonus: 50, floor: -100 };
-    }
-    let n = moves.len() as i32 / 2;
-    Taste { bonus: (90 + n * 6).min(240), floor: -180 }
-}
 
 struct Game {
     v: Variant,
@@ -148,7 +128,7 @@ pub fn run() {
                 if let Some(i) = t.iter().position(|&x| x == "searchmoves") {
                     lim.only = t[i + 1..].iter().map_while(|s| g.pos.parse_move(s)).collect();
                 }
-                let taste = appetite(&g.pos, &g.moves);
+                let owed = crate::sac::story(&g.pos, &g.moves) == crate::sac::Story::Owed && knob(15) == 0;
                 let (p, h, pool, stop2) = (g.pos.clone(), g.hashes.clone(), pool.clone(), halt.clone());
                 halt.store(false, Relaxed);
                 stop.store(false, Relaxed);
@@ -160,7 +140,7 @@ pub fn run() {
                                 println!("info string the game is over\nbestmove 0000");
                                 return;
                             }
-                            let f = go_threads(&mut pool.lock().unwrap(), &p, &h, lim, taste, true);
+                            let f = go_threads(&mut pool.lock().unwrap(), &p, &h, lim, Taste { bonus: 0, floor: 0 }, owed && !infinite, true);
                             while infinite && !stop2.load(Relaxed) {
                                 std::thread::sleep(Duration::from_millis(2));
                             }
@@ -174,7 +154,7 @@ pub fn run() {
             }
             "stop" => {}
             "d" => println!("{} {}", g.v.uci(), g.pos.fen()),
-            "eval" => println!("{} cp for the side to move", crate::eval::evaluate(&g.pos)),
+            "eval" => println!("{} cp for the side to move", crate::eval::evaluate(&g.pos, &mut crate::net::Memory::new())),
             "quit" => return,
             _ => {}
         }

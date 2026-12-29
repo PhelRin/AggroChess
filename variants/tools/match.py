@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""match.py <variant> <A> <B> <games> <ms|nNODES> : paired random openings; A/B = path[,weights dir][,k=v;k=v]"""
+"""match.py <variant> <A> <B> <games> <ms|nNODES> : paired random openings; A/B = path[,weights dir][,k=v;k=v]
+Its sacrifice count is a rough one that also counts the ends of trades: tools/referee has the strict count."""
 import sys,random,subprocess,threading,queue,os,chess,chess.variant as cv,math
 B={'crazyhouse':cv.CrazyhouseBoard,'atomic':cv.AtomicBoard,'antichess':cv.AntichessBoard,'horde':cv.HordeBoard,'kingofthehill':cv.KingOfTheHillBoard,'3check':cv.ThreeCheckBoard,'racingkings':cv.RacingKingsBoard}
 v,a,b,games,lim=sys.argv[1:6]; games=int(games); limit='nodes '+lim[1:] if lim[0]=='n' else 'movetime '+lim
