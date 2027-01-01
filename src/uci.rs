@@ -50,6 +50,7 @@ pub fn uci_loop() {
     let mut board = Board::default();
     let mut book_path = String::from("ph-gambitbook.bin");
     let mut book: Option<Book> = None; // loaded lazily so `uci` answers instantly
+    let (mut limited, mut elo) = (false, 1500); // UCI_LimitStrength, UCI_Elo
     let own_book = true; // curated gambits always; Polyglot book used if BookPath exists
     let move_overhead: u64 = 50; // ms reserved per move for GUI / network lag
     let mut book_ok = true;
@@ -100,7 +101,7 @@ pub fn uci_loop() {
 
         match tokens[0] {
             "uci" => {
-                out!("id name AggroChess 5.2");
+                out!("id name AggroChess 5.3");
                 out!("id author Rinarto Gibson");
                 // Only a few knobs are exposed on purpose. Everything else (contempt, time
                 // safety margin) is fixed at tuned defaults. Hash keeps its default of 128 MB;
@@ -114,6 +115,14 @@ pub fn uci_loop() {
                 // tells the GUI the engine can think on the opponent's time ("go ponder")
                 out!("option name Ponder type check default false");
                 out!("option name UCI_Chess960 type check default false");
+                // a weaker opponent: the two standard options, so every GUI knows what they mean
+                out!("option name UCI_LimitStrength type check default false");
+                out!("option name UCI_Elo type spin default {} min {} max {}", elo, search::ELO_MIN, search::ELO_MAX);
+                if std::env::var_os("AGGRO_DEV").is_some() {
+                    for n in ["x_nodes", "x_noise", "x_blind"] {
+                        out!("option name {} type spin default -1 min -1 max 100000000", n);
+                    }
+                }
                 out!("uciok");
             }
             "isready" => {
@@ -139,7 +148,7 @@ pub fn uci_loop() {
                     // mode, the tuning knobs) is fixed; the knobs answer only in a
                     // development run (AGGRO_DEV set), for testing.
                     let dev = std::env::var_os("AGGRO_DEV").is_some();
-                    let name = if dev || name == "threads" || name == "bookpath" || name == "hash" || name == "uci_chess960" { name } else { String::new() };
+                    let name = if dev || name == "threads" || name == "bookpath" || name == "hash" || name == "uci_chess960" || name == "uci_limitstrength" || name == "uci_elo" { name } else { String::new() };
                     match name.as_str() {
                         "threads" => {
                             if let Ok(t) = value.parse::<usize>() {
@@ -153,11 +162,25 @@ pub fn uci_loop() {
                         "uci_chess960" => {
                             crate::notation::CHESS960.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);
                         }
+                        "uci_limitstrength" => {
+                            limited = value.trim().eq_ignore_ascii_case("true");
+                            search::LIMIT_ELO.store(if limited { elo } else { 0 }, Ordering::Relaxed);
+                        }
+                        "uci_elo" => {
+                            if let Ok(v) = value.trim().parse::<i32>() {
+                                elo = v.clamp(search::ELO_MIN, search::ELO_MAX);
+                                search::LIMIT_ELO.store(if limited { elo } else { 0 }, Ordering::Relaxed);
+                            }
+                        }
                         "hash" => {
                             // the table is made at the next isready (or search) in the new size
                             if let Ok(mb) = value.trim().parse::<usize>() {
                                 search::TT_SIZE_MB.store(mb.clamp(1, 65536), Ordering::Relaxed);
                             }
+                        }
+                        "x_nodes" | "x_noise" | "x_blind" => {
+                            let i = match name.as_str() { "x_nodes" => 0, "x_noise" => 1, _ => 2 };
+                            search::WEAK_BY_HAND[i].store(value.trim().parse().unwrap_or(-1), Ordering::Relaxed);
                         }
                         "swindle" => {
                             search::SWINDLE.store(value.trim().eq_ignore_ascii_case("true"), Ordering::Relaxed);

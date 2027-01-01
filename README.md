@@ -117,7 +117,7 @@ Using AggroChess in a project of your own? Open an issue and it can be added her
 
 ## UCI options
 
-Only five settings are exposed. Everything else is fixed: Aggression 220, Sacrifice Appetite 300 (growing until it has sacrificed, then 60), Contempt 50, swindles on, 50 ms move overhead.
+Only seven settings are exposed. Everything else is fixed: Aggression 220, Sacrifice Appetite 300 (growing until it has sacrificed, then 60), Contempt 50, swindles on, 50 ms move overhead.
 
 | Option | Default | What it does |
 |---|---|---|
@@ -125,6 +125,8 @@ Only five settings are exposed. Everything else is fixed: Aggression 220, Sacrif
 | `BookPath` | ph-gambitbook.bin | Optional Polyglot `.bin` opening book, used only after the built-in gambit lines run out. If the file doesn't exist, the engine thinks for itself from there. |
 | `Hash` | 128 | Hash table size in MB, made at the next `isready`. With several threads 128 MB fills within seconds, so long analysis gains from more. |
 | `UCI_Chess960` | false | Chess960 (Fischer Random). GUIs switch it on by themselves for a Chess960 game. The built-in opening book is only used from the normal starting position. |
+| `UCI_LimitStrength` | false | Play at the rating set in `UCI_Elo` instead of full strength. |
+| `UCI_Elo` | 1500 | The rating to play at, 800 to 2400. It looks at fewer positions, judges them less exactly and overlooks moves, but keeps its appetite for sacrifices. Measured against Stockfish 19 set to the same rating; below 1320 it is an estimate. Analysis (`go infinite`) is never weakened. |
 | `Ponder` | false | Tells the GUI the engine can think on the opponent's time (`go ponder`, `ponderhit`). The engine also names the reply it expects: `bestmove e7d6 ponder c3c4`. |
 
 To change the personality, edit `AGGRESSION` or `KING_CLAMP` in `src/eval.rs`, or `SACRIFICE_BONUS`, `AFTER_SAC_BONUS`, `CHAIN_BONUS` and the sacrifice pressure settings (`PRESSURE_START`, `PRESSURE_STEP`) in `src/search.rs`, and rebuild.
