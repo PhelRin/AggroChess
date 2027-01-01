@@ -2,7 +2,7 @@
 
 **AggroChess** is an aggressive, sacrificial chess engine written in Rust, in the spirit of Mikhail Tal. It is built to be *fun to play against*: it castles into attacks, throws pawns at your king, keeps pieces on the board, avoids draws, and will happily give up material to rip your king open. The goal is not to beat Stockfish. The goal is to play the kind of chess people enjoy losing to (and occasionally beating).
 
-Current version: **5.2.0**. What changed in each version is on the [Releases](https://github.com/PhelRin/AggroChess/releases) page.
+Current version: **5.3.0**. What changed in each version is on the [Releases](https://github.com/PhelRin/AggroChess/releases) page.
 
 * **Play it in your browser:** https://playaggro.netlify.app/ (game review, clocks, premoves, play from any position, share links and highlight clips).
 * **Play it on Android:** the APK in the [latest release](https://github.com/PhelRin/AggroChess/releases/latest) is an app: install it and play AggroChess offline. Chess apps such as DroidFish can also use it as their engine.
@@ -118,7 +118,7 @@ Using AggroChess in a project of your own? Open an issue and it can be added her
 
 ## UCI options
 
-Only five settings are exposed. Everything else is fixed: Aggression 220, Sacrifice Appetite 300 (growing until it has sacrificed, then 60), Contempt 50, swindles on, 50 ms move overhead.
+Only seven settings are exposed. Everything else is fixed: Aggression 220, Sacrifice Appetite 300 (growing until it has sacrificed, then 60), Contempt 50, swindles on, 50 ms move overhead.
 
 | Option | Default | What it does |
 |---|---|---|
@@ -126,6 +126,8 @@ Only five settings are exposed. Everything else is fixed: Aggression 220, Sacrif
 | `BookPath` | ph-gambitbook.bin | Optional Polyglot `.bin` opening book, used only after the built-in gambit lines run out. If the file doesn't exist, the engine thinks for itself from there. |
 | `Hash` | 128 | Hash table size in MB, made at the next `isready`. With several threads 128 MB fills within seconds, so long analysis gains from more. |
 | `UCI_Chess960` | false | Chess960 (Fischer Random). GUIs switch it on by themselves for a Chess960 game. The built-in opening book is only used from the normal starting position. |
+| `UCI_LimitStrength` | false | Play at the rating set in `UCI_Elo` instead of full strength. |
+| `UCI_Elo` | 1500 | The rating to play at, 800 to 2400. It looks at fewer positions, judges them less exactly and overlooks moves, but keeps its appetite for sacrifices. Measured against Stockfish 19 set to the same rating; below 1320 it is an estimate. Analysis (`go infinite`) is never weakened. |
 | `Ponder` | false | Tells the GUI the engine can think on the opponent's time (`go ponder`, `ponderhit`). The engine also names the reply it expects: `bestmove e7d6 ponder c3c4`. |
 
 To change the personality, edit `AGGRESSION` or `KING_CLAMP` in `src/eval.rs`, or `SACRIFICE_BONUS`, `AFTER_SAC_BONUS`, `CHAIN_BONUS` and the sacrifice pressure settings (`PRESSURE_START`, `PRESSURE_STEP`) in `src/search.rs`, and rebuild.
@@ -139,7 +141,7 @@ To change the personality, edit `AGGRESSION` or `KING_CLAMP` in `src/eval.rs`, o
    ```
 3. Find the binary at `target/release/aggro_chess.exe` (Windows) or `target/release/aggro_chess` (Linux/macOS). The opening book and all three networks are built in; `ph-gambitbook.bin` next to it is optional.
 
-`cargo test --release` runs the test suite. `aggro_chess bench` prints a node count that is the same for every correct build of a version (199334 for v5.2.0), and the speed of your machine.
+`cargo test --release` runs the test suite. `aggro_chess bench` prints a node count that is the same for every correct build of a version (199334 for v5.3.0), and the speed of your machine.
 
 ### Retraining the network
 

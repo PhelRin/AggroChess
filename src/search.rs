@@ -25,14 +25,67 @@ pub static TT_SIZE_MB: AtomicUsize = AtomicUsize::new(128);
 pub static NUM_THREADS: AtomicUsize = AtomicUsize::new(1);
 /// Draw score penalty (centipawns) from the engine's point of view.
 pub static CONTEMPT: AtomicI32 = AtomicI32::new(50);
-/// 0..=20. 20 = full strength. Lower levels limit nodes and add evaluation noise.
 /// Root bonus (centipawns) for moves that give up material. 0 = off.
 pub static SACRIFICE_BONUS: AtomicI32 = AtomicI32::new(300);
 /// A sacrifice only gets the bonus if its line scores at least this much.
 pub static SAC_FLOOR: AtomicI32 = AtomicI32::new(-100);
 /// ...and at a long think, which can follow a sacrifice that does not look sound at first.
 pub static SAC_FLOOR_DEEP: AtomicI32 = AtomicI32::new(-100);
-pub static SKILL: AtomicI32 = AtomicI32::new(20);
+/// UCI_LimitStrength and UCI_Elo: 0 = full strength, otherwise the rating to play at.
+pub static LIMIT_ELO: AtomicI32 = AtomicI32::new(0);
+/// Development: the three numbers of `weakness` by hand (-1 = by the rating).
+pub static WEAK_BY_HAND: [AtomicI32; 3] = [const { AtomicI32::new(-1) }; 3];
+
+/// How a weaker AggroChess plays: it looks at fewer positions, judges them less exactly
+/// (`noise`, centipawns either way) and overlooks moves the way people do (`blind`, in
+/// thousandths). The appetite for sacrifices stays what it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Weakness {
+    pub nodes: u64,
+    pub noise: i32,
+    pub blind: i32,
+}
+
+pub fn weakness() -> Option<Weakness> {
+    let hand: Vec<i32> = WEAK_BY_HAND.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+    if hand[0] > 0 {
+        return Some(Weakness { nodes: hand[0] as u64, noise: hand[1].max(0), blind: hand[2].max(0) });
+    }
+    weakness_at(LIMIT_ELO.load(Ordering::Relaxed))
+}
+
+pub fn weakness_at(elo: i32) -> Option<Weakness> {
+    if elo == 0 {
+        return None;
+    }
+    let elo = elo.clamp(ELO_MIN, ELO_MAX);
+    let i = WEAKNESS.iter().rposition(|x| x.0 <= elo).unwrap().min(WEAKNESS.len() - 2);
+    let (a, z) = (WEAKNESS[i], WEAKNESS[i + 1]);
+    let t = (elo - a.0) as f64 / (z.0 - a.0) as f64;
+    let mix = |a: f64, z: f64| a + (z - a) * t;
+    Some(Weakness {
+        nodes: mix(a.1.ln(), z.1.ln()).exp() as u64,
+        noise: mix(a.2, z.2).round() as i32,
+        blind: mix(a.3, z.3).round() as i32,
+    })
+}
+
+pub const ELO_MIN: i32 = 800;
+pub const ELO_MAX: i32 = 2400;
+/// Rating, positions looked at, noise, moves overlooked in a thousand. Measured in matches with
+/// Stockfish 19 at the UCI_Elo of the same number (from 1320 up; below that against itself).
+const WEAKNESS: [(i32, f64, f64, f64); 9] = [
+    (800, 220.0, 145.0, 240.0),
+    (1000, 450.0, 105.0, 170.0),
+    (1200, 1000.0, 75.0, 115.0),
+    (1400, 2200.0, 52.0, 75.0),
+    (1600, 10500.0, 21.0, 25.0),
+    (1800, 26000.0, 11.0, 11.0),
+    (2000, 47000.0, 6.0, 6.0),
+    (2200, 100000.0, 3.0, 3.0),
+    (2400, 320000.0, 0.0, 0.0),
+];
+
 /// Evaluate with the NNUE (plus the personality layer) instead of the classical evaluation.
 pub static USE_NNUE: AtomicBool = AtomicBool::new(true);
 
@@ -1302,6 +1355,9 @@ pub struct Searcher {
     start: Instant,
     hard_limit: Option<Duration>,
     node_limit: Option<u64>,
+    /// a weaker AggroChess (see `Weakness`): every node is counted, and moves are overlooked
+    count_all: bool,
+    blind: u64,
 
     history: Box<[[[i32; 64]; 64]; 2]>,
     cont_hist: Vec<i16>,
@@ -1377,6 +1433,8 @@ impl Searcher {
             start: Instant::now(),
             hard_limit: None,
             node_limit: None,
+            count_all: false,
+            blind: 0,
             history: Box::new([[[0; 64]; 64]; 2]),
             cont_hist: vec![0; 768 * 768],
             capt_hist: Box::new([[[0; 6]; 64]; 12]),
@@ -1517,6 +1575,13 @@ impl Searcher {
 
     #[inline]
     fn check_time(&mut self) {
+        if self.count_all {
+            // a few hundred positions are all there is: count every one (the first depth is
+            // always finished)
+            if self.root_depth > 1 && self.node_limit.is_some_and(|n| self.nodes >= n) {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+        }
         if self.nodes & 1023 == 0 {
             self.shared_nodes.fetch_add(1024, Ordering::Relaxed);
             if let Some(p) = &self.parent_stop {
@@ -1537,6 +1602,29 @@ impl Searcher {
                 }
             }
         }
+    }
+
+    /// Does a weaker player miss this move here? The same answer each time within one search.
+    /// Taking back is hardly ever missed, long and backward moves are more often.
+    fn overlooks(&self, board: &Board, m: Move, ply: usize) -> bool {
+        let mut h = board.hash() ^ eval::NOISE_SEED.load(Ordering::Relaxed).rotate_left(17) ^ ((m.from as u64) << 6 | m.to as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        let mut p = self.blind;
+        if ply > 0 && self.stack[ply - 1].mv.is_some_and(|x| x.to == m.to) {
+            p /= 6;
+        } else {
+            let (df, dr) = ((m.from.file() as i32 - m.to.file() as i32).abs(), m.to.rank() as i32 - m.from.rank() as i32);
+            let back = if board.side_to_move() == Color::White { dr < 0 } else { dr > 0 };
+            if df.max(dr.abs()) >= 4 {
+                p = p * 3 / 2;
+            }
+            if back {
+                p = p * 4 / 3;
+            }
+        }
+        h % 1000 < p.min(950)
     }
 
     /// The 50-move rule and a lack of mating material end the game in a draw, but not when
@@ -2145,6 +2233,7 @@ impl Searcher {
             ROOT_FILTER.lock().unwrap().clone()
         };
         let mut next = 0;
+        let mut overlooked = false;
         while next < list.len {
             let i = next;
             next += 1;
@@ -2166,6 +2255,10 @@ impl Searcher {
             let capture = is_capture(board, m);
             let quiet = !capture && m.promotion.is_none();
             if quiet && skip_quiets {
+                continue;
+            }
+            if self.blind != 0 && !root && !in_check && self.overlooks(board, m, ply) {
+                overlooked = true;
                 continue;
             }
             let piece = board.piece_on(m.from).unwrap();
@@ -2503,6 +2596,9 @@ impl Searcher {
             }
         }
 
+        if move_count == 0 && overlooked {
+            return if static_eval != EVAL_NONE { static_eval } else { alpha };
+        }
         if move_count == 0 {
             // only the excluded move was legal (singular search)
             return if excluded.is_some() { alpha } else if in_check { -MATE + ply as i32 } else { self.draw_score(board) };
@@ -2710,6 +2806,9 @@ impl Searcher {
         for i in 0..list.len {
             let m = list.pick(i);
             legal += 1;
+            if self.blind != 0 && !in_check && self.overlooks(board, m, ply) {
+                continue;
+            }
             if !in_check {
                 let capture = is_capture(board, m);
                 if let Some(p) = m.promotion {
@@ -3232,11 +3331,12 @@ fn search_position_inner(
     let tt = get_global_tt(TT_SIZE_MB.load(Ordering::Relaxed));
     tt.new_search();
     let mut limits = limits;
-    let skill = SKILL.load(Ordering::Relaxed).clamp(0, 20);
-    if skill < 20 {
-        let cap = (200.0 * 1.45f64.powi(skill)) as u64;
-        limits.nodes = Some(limits.nodes.map_or(cap, |n| n.min(cap)));
-        eval::NOISE.store((20 - skill) * 7, Ordering::Relaxed);
+    // a move of a game at a limited strength; analysis is never weakened
+    let weak = if limits.hard.is_some() { weakness() } else { None };
+    let tt = if weak.is_some() { Arc::new(TranspositionTable::new(4)) } else { tt };
+    if let Some(w) = weak {
+        limits.nodes = Some(limits.nodes.map_or(w.nodes, |n| n.min(w.nodes)));
+        eval::NOISE.store(w.noise, Ordering::Relaxed);
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -3268,6 +3368,7 @@ fn search_position_inner(
         Some(h) => h >= Duration::from_millis(DEEP_MIN_MS.load(Ordering::Relaxed).max(0) as u64),
         None => limits.depth.is_none() && limits.nodes.is_none(),
     };
+    let deep_mode = deep_mode && weak.is_none();
     DEEP.store(deep_mode, Ordering::Relaxed);
     TAL_MODE.store(false, Ordering::Relaxed);
 
@@ -3288,7 +3389,7 @@ fn search_position_inner(
     let mut tal_cands = if TAL_LOOK.load(Ordering::Relaxed)
         && deep_mode
         && sac.bonus > 0
-        && skill >= 20
+        && weak.is_none()
         && limits.asked.or(limits.hard).map_or(false, |h| h >= Duration::from_millis(TAL_LOOK_MIN_MS.load(Ordering::Relaxed) as u64))
         && limits.nodes.is_none()
         && limits.depth.is_none()
@@ -3305,7 +3406,7 @@ fn search_position_inner(
         && limits.hard.is_some()
         && limits.soft == limits.hard
         && SEEK_SAC.load(Ordering::Relaxed)
-        && skill >= 20
+        && weak.is_none()
         && sac.bonus > 0
         && REAL_SACS[board.side_to_move() as usize].load(Ordering::Relaxed) == 0
         && board.fullmove_number() as i32 >= SEEK_FROM.load(Ordering::Relaxed)
@@ -3344,10 +3445,14 @@ fn search_position_inner(
     s.start = start;
     s.hard_limit = limits.hard;
     s.node_limit = limits.nodes;
+    if let Some(w) = weak {
+        s.blind = w.blind as u64;
+        s.count_all = true;
+    }
 
     // ---- Tal's forcing lines (deep mode, in trouble) ----
     let mut quick_score: Option<i32> = None;
-    if deep_mode && PRIME.load(Ordering::Relaxed) && skill >= 20 && ROOT_FILTER.lock().unwrap().is_empty() {
+    if deep_mode && PRIME.load(Ordering::Relaxed) && weak.is_none() && ROOT_FILTER.lock().unwrap().is_empty() {
         let base = full_hard;
         if let Some(h) = base {
             quick_score = prime_forcing_lines(board, &s.hashes, &tt, sac, h * PRIME_PCT.load(Ordering::Relaxed).clamp(0, 60) as u32 / 100, print_info);
@@ -3416,7 +3521,7 @@ fn search_position_inner(
 
     // helper threads start only now: the forcing lines above are searched on their own first,
     // so the helpers neither take the CPU from them nor crowd their results out of the table
-    let num_threads = NUM_THREADS.load(Ordering::Relaxed).max(1);
+    let num_threads = if weak.is_some() { 1 } else { NUM_THREADS.load(Ordering::Relaxed).max(1) };
 
     let mut handles = Vec::new();
     for t in 1..num_threads {
@@ -3744,7 +3849,7 @@ fn search_position_inner(
     let fixed_time = full_hard.is_some() && full_soft == full_hard;
     let look_anyway = fixed_time
         && deep_mode
-        && skill >= 20
+        && weak.is_none()
         && TAL_LOOK.load(Ordering::Relaxed)
         && QUIET_TRIES.load(Ordering::Relaxed) > 0
         && limits.nodes.is_none()
@@ -4200,7 +4305,7 @@ fn search_position_inner(
     let worth = if best_score.abs() < MATE_BOUND { best_score - s.root_best_sb } else { best_score };
     if SEEK_SAC.load(Ordering::Relaxed)
         && in_game
-        && skill >= 20
+        && weak.is_none()
         && sac.bonus > 0
         && best_score.abs() < MATE_BOUND
         && limits.hard.is_some()
@@ -4313,7 +4418,7 @@ fn search_position_inner(
     // can wait a move. Being mated, one that does not bring the mate any closer.
     if OWED_SAC.load(Ordering::Relaxed)
         && in_game
-        && skill >= 20
+        && weak.is_none()
         && sac.bonus > 0
         && BEAUTIFUL_MATES.load(Ordering::Relaxed)
         && limits.hard.is_some()

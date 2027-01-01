@@ -790,4 +790,18 @@ mod nnue_tests {
         );
         assert_eq!(sacs, [1, 0]);
     }
+
+    #[test]
+    fn a_lower_rating_is_a_weaker_engine_all_the_way_down() {
+        use crate::search::{weakness_at, ELO_MAX, ELO_MIN};
+        assert!(weakness_at(0).is_none(), "full strength unless asked");
+        let mut last: Option<crate::search::Weakness> = None;
+        for elo in (ELO_MIN..=ELO_MAX).step_by(10) {
+            let w = weakness_at(elo).unwrap();
+            if let Some(l) = last {
+                assert!(w.nodes >= l.nodes && w.noise <= l.noise && w.blind <= l.blind, "{elo}: {w:?} after {l:?}");
+            }
+            last = Some(w);
+        }
+    }
 }

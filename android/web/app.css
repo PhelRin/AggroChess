@@ -74,15 +74,16 @@ body:not(.in-app) > * { visibility: hidden; }
 .seg-kings img { width: 40px; height: 40px; }
 .seg-kings.random img + img { margin-left: -20px; }
 .seg-kings img[src$='bK.svg'] { filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.9)); }
-.in-app .seg.active, .in-app .seg-start.active { background: var(--surface-2); box-shadow: inset 0 0 0 1.5px var(--accent-color); }
-.in-app .seg-start { min-height: 44px; border-radius: 11px; }
+.in-app .seg.active, .in-app .seg-start.active, .in-app .seg-elo.active { background: var(--surface-2); box-shadow: inset 0 0 0 1.5px var(--accent-color); }
+.in-app .seg-start, .in-app .seg-elo { min-height: 44px; border-radius: 11px; }
 .in-app .tc-grid { gap: 6px; }
 .in-app .tc { min-height: 56px; justify-content: center; border: 0; border-radius: 12px; background: var(--surface-color); }
 .in-app .tc span { text-transform: none; letter-spacing: 0; font-size: 0.7rem; }
 .in-app .tc.active { background: var(--surface-2); box-shadow: inset 0 0 0 1.5px var(--accent-color); }
 .in-app .btn { border-radius: 14px; text-align: center; min-height: 48px; padding: 0.7rem 1.2rem; }
 .in-app .btn:active:not(:disabled) { transform: scale(0.98); }
-.in-app .setup-card .btn-full { margin-top: 20px; min-height: 56px; font-size: 1.08rem; font-family: var(--font-heading); background: var(--accent-color); border-color: var(--accent-color); color: #fff; position: sticky; bottom: 0; }
+.in-app .setup-card .btn-full { margin-top: 20px; min-height: 56px; font-size: 1.08rem; font-family: var(--font-heading); background: var(--accent-color); border-color: var(--accent-color); color: #fff; position: sticky; bottom: 0; z-index: 1; box-shadow: 0 12px 0 10px var(--bg-color); }
+.in-app .elo-box { scroll-margin: 12px 0 92px; } /* clear of the Play button */
 
 .resume { display: flex; align-items: center; padding: 14px; border: 0; border-radius: 18px; background: var(--surface-color); color: #fff; text-align: left; }
 .resume:active { background: var(--surface-2); }
