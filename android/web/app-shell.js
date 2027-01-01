@@ -175,6 +175,10 @@
         b.innerHTML = `<span class="seg-kings ${b.dataset.side}">${pics}</span><span>${b.textContent}</span>`;
     });
 
+    // the rating slider opens below the choice: bring it clear of the Play button
+    document.querySelector('.seg-elo[data-elo="pick"]').addEventListener('click', () =>
+        requestAnimationFrame(() => $('elo-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' })));
+
     let screen = 'home';
     let gameFrom = 'home'; // where the back arrow in a game leads
     let puzzlesLoaded = false;
@@ -256,7 +260,7 @@
         }
     }
 
-    const gameName = (game) => (game.tc && game.tc !== 'none' ? G.tcLabel(game.tc) : 'Casual game');
+    const gameName = (game) => (game.tc && game.tc !== 'none' ? G.tcLabel(game.tc) : 'Casual game') + (game.elo ? ` · vs ${game.elo}` : '');
 
     function miniBoard(fen, flip) {
         const cells = [];
